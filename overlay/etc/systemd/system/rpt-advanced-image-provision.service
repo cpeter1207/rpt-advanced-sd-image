@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+[Unit]
+Description=Enroll the RPT Advanced appliance
+Wants=network-online.target
+After=network-online.target userconfig.service
+Before=rpt-advanced.service rpt-advanced-accounts.service nginx.service rpt-advanced-dex.service rpt-advanced-oauth.service
+ConditionPathExists=!/etc/rpt_advanced/image-provisioned
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/rpt-advanced-image/provision.py
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

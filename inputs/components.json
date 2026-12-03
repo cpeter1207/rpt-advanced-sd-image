@@ -1,0 +1,19 @@
+[
+  "cpeter1207/rpt_advanced",
+  "cpeter1207/rpt-advanced-web-console",
+  "cpeter1207/USBRadioPlus",
+  "cpeter1207/rate_adjusting_pcm_ring",
+  "cpeter1207/rptadv-codec-adapters",
+  "cpeter1207/rptadv-ffmpeg-adapter",
+  "cpeter1207/rptadv-gpio-adapter",
+  "cpeter1207/rptadv-portaudio-alsa-adapter",
+  "cpeter1207/rptadv-samplerate-adapter",
+  "cpeter1207/librptadvradio",
+  "cpeter1207/librptadvdtmf",
+  "cpeter1207/librptadvecholink",
+  "cpeter1207/librptadviax2",
+  "cpeter1207/librptadvschedule",
+  "cpeter1207/librptadvtone",
+  "cpeter1207/librptadvmorse",
+  "cpeter1207/librptadvtemplate"
+]

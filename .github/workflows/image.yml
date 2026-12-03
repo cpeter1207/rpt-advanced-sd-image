@@ -1,0 +1,182 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+name: Raspberry Pi SD image
+
+on:
+  repository_dispatch:
+    types: [rpt-advanced-component-released]
+  schedule:
+    - cron: '37 */4 * * *'
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the boot-tested image and update the download page
+        type: boolean
+        default: false
+      manifest_path:
+        description: Optional exact package manifest path in this checkout
+        type: string
+        required: false
+  workflow_call:
+    inputs:
+      publish:
+        type: boolean
+        default: false
+      manifest_path:
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify the input contract, first-boot certificates and scripts
+        run: |
+          python3 -B scripts/test-image.py
+          for script in scripts/*.sh; do bash -n "$script"; done
+          sh -n overlay/usr/local/libexec/rpt-advanced-image/activate
+
+  image:
+    needs: preflight
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    outputs:
+      published: ${{ steps.release.outputs.published }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PUBLISH: ${{ github.event_name == 'repository_dispatch' || github.event_name == 'schedule' || inputs.publish }}
+      INPUT_MANIFEST: ${{ inputs.manifest_path }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Resolve and lock released packages
+        id: cohort
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .output/input
+          if [[ -n "$INPUT_MANIFEST" ]]; then
+            manifest=$(realpath -- "$INPUT_MANIFEST")
+            [[ "$manifest" == "$GITHUB_WORKSPACE/"* ]]
+            install -m 0644 "$manifest" .output/input/packages.json
+            printf '{}\n' >.output/input/cohort.json
+            python3 scripts/inputs.py validate .output/input/packages.json
+          else
+            args=()
+            if [[ "$GITHUB_EVENT_NAME" == repository_dispatch ]]; then
+              args+=(--event "$GITHUB_EVENT_PATH")
+            fi
+            # A just-published component can take a few seconds to appear over HTTPS.
+            for attempt in 1 2 3; do
+              if python3 scripts/resolve-release.py "${args[@]}" --output .output/input/packages.json --cohort .output/input/cohort.json; then
+                break
+              fi
+              [[ "$attempt" != 3 ]]
+              sleep 15
+            done
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+            last_tag=$(gh release list --exclude-drafts --limit 100 --json tagName --jq '[.[].tagName | select(test("^image-[0-9]+-[0-9]+$"))] | sort_by(split("-")[1:] | map(tonumber)) | last // ""')
+            if [[ -n "$last_tag" ]] &&
+               gh release download "$last_tag" --pattern packages.json --output .output/input/previous.json &&
+               cmp -s .output/input/previous.json .output/input/packages.json; then
+              echo 'skip=true' >>"$GITHUB_OUTPUT"
+            fi
+          fi
+      - name: Install native image and test tools
+        if: steps.cohort.outputs.skip != 'true'
+        run: |
+          sudo apt-get -q update
+          sudo apt-get -q install -y --no-install-recommends \
+            cloud-guest-utils e2fsprogs qemu-system-arm openssh-client curl xz-utils
+      - name: Build the SD image
+        if: steps.cohort.outputs.skip != 'true'
+        run: bash scripts/build-image.sh .output/input/packages.json .output/result
+      - name: Boot and exercise the built image
+        if: steps.cohort.outputs.skip != 'true'
+        run: bash scripts/smoke-image.sh .output/result/rpt-advanced-pi-arm64.img .output/smoke
+      - name: Record smoke-test output
+        if: always() && steps.cohort.outputs.skip != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: image-verification-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .output/smoke/
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Compress and checksum the verified image
+        if: steps.cohort.outputs.skip != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          install -m 0644 .output/input/cohort.json .output/result/cohort.json
+          install -m 0644 inputs/upstream.json .output/result/upstream.json
+          install -m 0644 .output/smoke/smoke-result.txt .output/result/verification.txt
+          cd .output/result
+          xz --threads=2 -6 rpt-advanced-pi-arm64.img
+          test "$(stat --format=%s rpt-advanced-pi-arm64.img.xz)" -lt 2147483648
+          sha256sum rpt-advanced-pi-arm64.img.xz packages.json cohort.json upstream.json \
+            debian-package-inventory.tsv verification.txt >SHA256SUMS
+      - name: Store a candidate for manual testing
+        if: steps.cohort.outputs.skip != 'true' && env.PUBLISH != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rpt-advanced-pi-arm64-${{ github.run_id }}
+          path: .output/result/
+          retention-days: 7
+          compression-level: 0
+      - name: Publish the boot-tested image
+        if: steps.cohort.outputs.skip != 'true' && env.PUBLISH == 'true'
+        id: release
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == cpeter1207/rpt-advanced-sd-image && "$GITHUB_REF" == refs/heads/main ]]
+          tag="image-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT"
+          gh release create "$tag" --target "$GITHUB_SHA" --latest=false \
+            --title "RPT Advanced Raspberry Pi image $GITHUB_RUN_NUMBER" \
+            --notes "Includes the exact versions in packages.json and cohort.json. See the download page and repository source instructions." \
+            .output/result/*
+          echo 'published=true' >>"$GITHUB_OUTPUT"
+
+  download-page:
+    needs: image
+    if: needs.image.outputs.published == 'true'
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: image-download-page
+      cancel-in-progress: false
+    permissions:
+      pages: write
+      id-token: write
+      contents: read
+    environment:
+      name: github-pages
+      url: ${{ steps.pages.outputs.page_url }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/configure-pages@v5
+      - name: Index the highest successful release run
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .output/pages
+          tag=$(gh release list --exclude-drafts --limit 100 --json tagName --jq '[.[].tagName | select(test("^image-[0-9]+-[0-9]+$"))] | sort_by(split("-")[1:] | map(tonumber)) | last')
+          gh release download "$tag" --pattern SHA256SUMS --output .output/pages/SHA256SUMS
+          python3 scripts/download-page.py "$tag" .output/pages/SHA256SUMS .output/pages/index.html
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: .output/pages
+      - id: pages
+        uses: actions/deploy-pages@v4

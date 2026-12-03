@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+[Unit]
+Description=Activate the initial RPT Advanced site
+After=rpt-advanced-image-provision.service rpt-advanced.service
+Requires=rpt-advanced.service
+ConditionPathExists=/etc/rpt_advanced/image-provisioned
+ConditionPathExists=!/var/lib/rpt-advanced/image-activated
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh /usr/local/libexec/rpt-advanced-image/activate
+TimeoutStartSec=90
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

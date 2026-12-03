@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+[Unit]
+Description=Local OpenID Connect provider for RPT Advanced
+After=rpt-advanced-image-provision.service rpt-advanced-dex-boundary.service
+Requires=rpt-advanced-dex-boundary.service
+ConditionPathExists=/etc/rpt_advanced/dex.json
+
+[Service]
+User=rpt-advanced-dex
+Group=rpt-advanced-dex
+StateDirectory=rpt-advanced-dex
+StateDirectoryMode=0700
+ExecStart=/usr/local/bin/dex serve /etc/rpt_advanced/dex.json
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Validate the image's binary and corresponding-source inputs."""
+
+import argparse
+import hashlib
+import json
+import re
+import subprocess
+from pathlib import Path
+from urllib.parse import urlsplit
+
+UPSTREAM = Path(__file__).resolve().parents[1] / "inputs/upstream.json"
+COHORT = {"rpt-advanced": "arm64", "rpt-advanced-console": "all", "rpt-advanced-cli": "arm64"}
+CONSOLE_RELEASE = "https://github.com/cpeter1207/rpt-advanced-web-console/releases/download/"
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def unique_object(pairs):
+    result = dict(pairs)
+    require(len(result) == len(pairs), "duplicate manifest member")
+    return result
+
+
+def read_json(path):
+    return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
+
+
+def https(url):
+    address = urlsplit(url)
+    return address.scheme == "https" and address.hostname and not (
+        address.username or address.password or any(char.isspace() for char in url)
+    )
+
+
+def sha_ok(value):
+    return isinstance(value, str) and re.fullmatch("[a-f0-9]{64}", value)
+
+
+def validate_release_manifest(path, *, require_cohort=True):
+    manifest = read_json(path)
+    require(
+        isinstance(manifest, dict) and set(manifest) == {"packages", "sources"},
+        "manifest needs packages and sources",
+    )
+    sources = manifest["sources"]
+    require(isinstance(sources, dict) and sources, "corresponding source inventory is empty")
+    for name, item in sources.items():
+        require(re.fullmatch(r"[a-z0-9][a-z0-9+_.-]*", name), "invalid source name")
+        require(
+            isinstance(item, dict)
+            and set(item) == {"url", "sha256"}
+            and https(item["url"])
+            and sha_ok(item["sha256"]),
+            f"invalid corresponding source for {name}",
+        )
+    packages = manifest["packages"]
+    require(isinstance(packages, list), "packages must be an array")
+    names = {}
+    assets = set()
+    for item in packages:
+        require(
+            isinstance(item, dict)
+            and set(item) == {"package", "version", "architecture", "sha256", "url", "source"},
+            "invalid package manifest entry",
+        )
+        name = item["package"]
+        require(re.fullmatch(r"[a-z0-9][a-z0-9+.-]+", name), "invalid package name")
+        require(name not in names, f"duplicate package: {name}")
+        require(item["architecture"] in {"arm64", "all"}, f"wrong architecture: {name}")
+        require(re.fullmatch(r"[A-Za-z0-9+.:~_-]+", item["version"]), f"invalid version: {name}")
+        require(item["source"] in sources, f"missing corresponding source: {name}")
+        require(https(item["url"]) and sha_ok(item["sha256"]), f"unverified package: {name}")
+        if name == "rpt-advanced-console":
+            require(item["url"].startswith(CONSOLE_RELEASE), "console must come from its public release repository")
+        asset = Path(urlsplit(item["url"]).path).name
+        require(re.fullmatch(r"[A-Za-z0-9+._~-]+\.deb", asset), f"invalid asset name: {name}")
+        require(asset not in assets, f"duplicate asset name: {asset}")
+        names[name] = item["architecture"]
+        assets.add(asset)
+    if require_cohort:
+        require(all(names.get(name) == arch for name, arch in COHORT.items()), "missing controller, CLI, or console")
+    return manifest
+
+
+def fetch_verified(url, sha256, target):
+    with target.with_suffix(target.suffix + ".partial").open("xb") as partial:
+        temporary = Path(partial.name)
+        try:
+            subprocess.run(
+                ["curl", "--fail", "--silent", "--show-error", "--location", "--retry", "3",
+                 "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2", "--", url],
+                stdout=partial,
+                check=True,
+            )
+            partial.flush()
+            with temporary.open("rb") as package:
+                digest = hashlib.file_digest(package, "sha256").hexdigest()
+            require(digest == sha256, f"SHA-256 mismatch: {target.name}")
+            partial.close()
+            temporary.replace(target)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def fetch_packages(manifest, directory):
+    directory.mkdir(exist_ok=False)
+    for item in manifest["packages"]:
+        name = item["package"]
+        target = directory / Path(urlsplit(item["url"]).path).name
+        fetch_verified(item["url"], item["sha256"], target)
+        for field in ("package", "version", "architecture"):
+            output = subprocess.check_output(
+                ["dpkg-deb", "--field", target, field.capitalize()], text=True
+            ).strip()
+            require(output == item[field], f"package {name} has unexpected {field}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=["validate", "packages", "upstream", "value"])
+    parser.add_argument("input")
+    parser.add_argument("output", nargs="?")
+    args = parser.parse_args()
+    if args.command == "validate":
+        validate_release_manifest(Path(args.input))
+    elif args.command == "packages":
+        fetch_packages(validate_release_manifest(Path(args.input)), Path(args.output))
+    else:
+        selected = read_json(UPSTREAM)[args.input]
+        if args.command == "upstream":
+            fetch_verified(selected["url"], selected["sha256"], Path(args.output))
+        else:
+            print(selected[args.output])
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, TypeError, KeyError, OSError, subprocess.SubprocessError) as error:
+        raise SystemExit(f"Image input error: {error}") from error

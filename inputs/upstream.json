@@ -1,0 +1,26 @@
+{
+  "raspberry_pi_os": {
+    "version": "2026-12-03",
+    "url": "https://downloads.raspberrypi.com/raspios_lite_arm64/images/raspios_lite_arm64-2026-12-03/2026-12-03-raspios-trixie-arm64-lite.img.xz",
+    "sha256": "3a4800abdda8e8fe9da73ae838f92a92ce0026d39929725425bdb3beca3bc533",
+    "source": "https://www.raspberrypi.com/software/operating-systems/",
+    "sbom": "https://downloads.raspberrypi.com/raspios_lite_arm64/images/raspios_lite_arm64-2026-12-03/2026-12-03-raspios-trixie-arm64-lite.sbom.xz"
+  },
+  "oauth2_proxy": {
+    "version": "7.15.6",
+    "url": "https://github.com/oauth2-proxy/oauth2-proxy/releases/download/v7.15.6/oauth2-proxy-v7.15.6.linux-arm64.tar.gz",
+    "sha256": "3593e50daa517eaa8f8d0966b95786a61a4cdf491694dc9091b8cd32daa85d56",
+    "source": "https://github.com/oauth2-proxy/oauth2-proxy/tree/v7.15.6"
+  },
+  "dex": {
+    "version": "2.46.1",
+    "image": "ghcr.io/dexidp/dex@sha256:331e0a33d66b182302fd906c435cfcdcd2fe065cee5bd5346668e06379449e8c",
+    "source": "https://github.com/dexidp/dex/tree/v2.46.1"
+  },
+  "sa818": {
+    "version": "028eacfc5f0f940f8d5953fdd3c4004688f3d6ea",
+    "url": "https://raw.githubusercontent.com/AllStarLink/ASL3/028eacfc5f0f940f8d5953fdd3c4004688f3d6ea/bin/sa818",
+    "sha256": "1945c4a8c8cf936f342216a7f2c6784c66f24ffba999a6c0f2c1efc31738aed0",
+    "source": "https://github.com/AllStarLink/ASL3/blob/028eacfc5f0f940f8d5953fdd3c4004688f3d6ea/bin/sa818"
+  }
+}

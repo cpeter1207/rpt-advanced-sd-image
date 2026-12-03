@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+[Unit]
+Description=Browser sign-in for RPT Advanced
+Requires=rpt-advanced-dex.service nginx.service
+After=rpt-advanced-image-provision.service rpt-advanced-dex.service nginx.service
+ConditionPathExists=/etc/rpt_advanced/oauth2-proxy.cfg
+
+[Service]
+User=rpt-advanced-oauth
+Group=rpt-advanced-oauth
+ExecStart=/usr/local/bin/oauth2-proxy --config=/etc/rpt_advanced/oauth2-proxy.cfg
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=multi-user.target

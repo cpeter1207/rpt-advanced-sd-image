@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+set -Eeuo pipefail
+
+if [[ $# != 2 || $(uname -m) != aarch64 ]]; then
+    echo 'Usage on an ARM64 Linux builder: bash scripts/smoke-image.sh IMAGE LOG_DIR' >&2
+    exit 2
+fi
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+image=$(realpath -- "$1")
+mkdir -p -- "$2"
+logs=$(realpath -- "$2")
+work=$(mktemp -d -- "$logs/.smoke.XXXXXXXX")
+root="$work/root"
+loop=''
+emulator=''
+cleanup() {
+    if [[ -n "$emulator" ]]; then
+        kill "$emulator" 2>/dev/null || true
+        wait "$emulator" 2>/dev/null || true
+    fi
+    if mountpoint -q "$root"; then
+        sudo umount --recursive "$root"
+    fi
+    if [[ -n "$loop" ]]; then
+        sudo losetup --detach "$loop"
+    fi
+    sudo rm -rf -- "$work"
+}
+trap cleanup EXIT
+umask 077
+
+# The publishable disk is kept untouched. The VM copy has a generic AArch64
+# boot kernel and ephemeral login, while all appliance payloads are unchanged.
+cp --reflink=auto --sparse=always "$image" "$work/smoke.img"
+mkdir "$root"
+loop=$(sudo losetup --find --show --partscan "$work/smoke.img")
+sudo udevadm settle
+sudo mount "${loop}p2" "$root"
+sudo mount "${loop}p1" "$root/boot/firmware"
+for filesystem in dev proc sys; do
+    sudo mount --rbind "/$filesystem" "$root/$filesystem"
+    sudo mount --make-rslave "$root/$filesystem"
+done
+sudo mv "$root/etc/resolv.conf" "$root/etc/resolv.conf.saved"
+sudo cp -L /etc/resolv.conf "$root/etc/resolv.conf"
+printf '#!/bin/sh\nexit 101\n' | sudo tee "$root/usr/sbin/policy-rc.d" >/dev/null
+sudo chmod 0755 "$root/usr/sbin/policy-rc.d"
+in_vm() {
+    sudo chroot "$root" env DEBIAN_FRONTEND=noninteractive SYSTEMD_OFFLINE=1 "$@"
+}
+in_vm apt-get update >"$logs/smoke-kernel.log" 2>&1
+in_vm apt-get install -y --no-install-recommends linux-image-arm64 >>"$logs/smoke-kernel.log" 2>&1
+kernel=$(sudo find "$root/boot" -maxdepth 1 -type f -name 'vmlinuz-*-arm64' -print | sort -V | tail -1)
+[[ -n "$kernel" ]]
+initrd=${kernel/vmlinuz-/initrd.img-}
+test -f "$initrd"
+sudo install -o "$(id -u)" -g "$(id -g)" -m 0600 "$kernel" "$work/vmlinuz"
+sudo install -o "$(id -u)" -g "$(id -g)" -m 0600 "$initrd" "$work/initrd.img"
+
+ssh-keygen -q -t ed25519 -N '' -f "$work/operator"
+openssl rand -hex 24 >"$work/password"
+password_hash=$(openssl passwd -6 -stdin <"$work/password")
+in_vm useradd --uid 1000 --user-group --create-home --shell /bin/bash --groups sudo rpt-smoke
+printf 'rpt-smoke:%s\n' "$password_hash" | in_vm chpasswd --encrypted
+unset password_hash
+in_vm install -o rpt-smoke -g rpt-smoke -d -m 0700 /home/rpt-smoke/.ssh
+sudo install -o 1000 -g 1000 -m 0600 "$work/operator.pub" "$root/home/rpt-smoke/.ssh/authorized_keys"
+printf '%s\n' 'rpt-smoke ALL=(ALL) NOPASSWD: ALL' | sudo tee "$root/etc/sudoers.d/99-rpt-image-smoke" >/dev/null
+sudo chmod 0440 "$root/etc/sudoers.d/99-rpt-image-smoke"
+printf '%s\n' rpt-image-smoke | sudo tee "$root/etc/hostname" >/dev/null
+printf '%s\n' '127.0.1.1 rpt-image-smoke' | sudo tee -a "$root/etc/hosts" >/dev/null
+root_uuid=$(sudo blkid -s UUID -o value "${loop}p2")
+sudo mv -Tf "$root/etc/resolv.conf.saved" "$root/etc/resolv.conf"
+sudo rm -f -- "$root/usr/sbin/policy-rc.d"
+sudo sync
+sudo umount --recursive "$root"
+sudo losetup --detach "$loop"
+loop=''
+
+qemu-system-aarch64 -machine virt -cpu cortex-a72 -accel tcg,thread=multi -m 2048 -smp 2 \
+    -display none -monitor none -serial "file:$logs/smoke-serial.log" -no-reboot \
+    -drive "file=$work/smoke.img,if=virtio,format=raw" \
+    -kernel "$work/vmlinuz" -initrd "$work/initrd.img" \
+    -append "root=UUID=$root_uuid console=ttyAMA0 rw rootwait" \
+    -netdev 'user,id=net,hostfwd=tcp:127.0.0.1:10022-:22,hostfwd=tcp:127.0.0.1:10080-:80,hostfwd=tcp:127.0.0.1:10443-:443' \
+    -device virtio-net-pci,netdev=net >"$logs/smoke-qemu.log" 2>&1 &
+emulator=$!
+
+remote=(ssh -T -i "$work/operator" -p 10022 -o BatchMode=yes -o ConnectTimeout=3
+        -o StrictHostKeyChecking=accept-new -o "UserKnownHostsFile=$work/known_hosts"
+        rpt-smoke@127.0.0.1)
+
+for _ in {1..72}; do
+    kill -0 "$emulator"
+    if "${remote[@]}" 'sudo test -f /var/lib/rpt-advanced/image-activated &&
+        systemctl is-active --quiet rpt-advanced-oauth.service' 2>/dev/null; then
+        break
+    fi
+    sleep 5
+done
+
+"${remote[@]}" 'set -eu
+    sudo test -f /var/lib/rpt-advanced/image-activated
+    systemctl is-active --quiet ssh.service &&
+    systemctl is-active --quiet nginx.service &&
+    systemctl is-active --quiet nftables.service &&
+    systemctl is-active --quiet rpt-advanced.service &&
+    systemctl is-active --quiet rpt-advanced-accounts.service &&
+    systemctl is-active --quiet rpt-advanced-dex.service &&
+    systemctl is-active --quiet rpt-advanced-oauth.service &&
+    sudo nft list chain inet rpt_advanced_image input
+    sudo nft list chain inet rpt_advanced_oidc require_console_proxy
+    dpkg-query -W rpt-advanced rpt-advanced-cli rpt-advanced-console
+    sudo rpt-advanced-cli get rpt:health' >"$logs/smoke-services.log"
+
+"${remote[@]}" 'cat /etc/rpt_advanced/appliance-ca.pem' >"$work/appliance-ca.pem"
+domain=rpt-image-smoke.local
+curl --fail --silent --show-error --retry 5 --retry-connrefused --cacert "$work/appliance-ca.pem" \
+    --connect-to "$domain:443:127.0.0.1:10443" "https://$domain/" >"$work/browser.html"
+"${remote[@]}" 'cat /usr/share/rpt-advanced-console/www/index.html' >"$work/packaged.html"
+cmp -- "$work/packaged.html" "$work/browser.html"
+bundle=$(sed -nE 's|.*src="(/assets/[A-Za-z0-9._-]+\.js)".*|\1|p' "$work/browser.html" | sed -n '1p')
+[[ "$bundle" =~ ^/assets/[A-Za-z0-9._-]+\.js$ ]]
+curl --fail --silent --show-error --cacert "$work/appliance-ca.pem" \
+    --connect-to "$domain:443:127.0.0.1:10443" "https://$domain$bundle" >"$work/browser.js"
+"${remote[@]}" "cat /usr/share/rpt-advanced-console/www$bundle" >"$work/packaged.js"
+cmp -- "$work/packaged.js" "$work/browser.js"
+sha256sum "$work/browser.js" | awk -v asset="$bundle" '{print $1, asset}' >"$logs/console-bundle.sha256"
+curl --fail --silent --show-error --head --connect-to "$domain:80:127.0.0.1:10080" \
+    "http://$domain/" | grep -qi "^location: https://$domain/"
+api_status=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
+    --cacert "$work/appliance-ca.pem" --connect-to "$domain:443:127.0.0.1:10443" \
+    "https://$domain/api/v1/")
+[[ "$api_status" == 401 ]]
+
+# Use only the disposable VM password and never write it to the logs.
+"${remote[@]}" "install -m 0600 /dev/stdin /home/rpt-smoke/smoke-password" <"$work/password"
+"${remote[@]}" "python3 -I - $domain /home/rpt-smoke/smoke-password" <"$repo/scripts/smoke-login.py"
+printf '%s\n' 'PASS: ARM64 guest boot, SSH, HTTP redirect, HTTPS console, PAM sign-in, HAL authentication and firewall.' \
+    | tee "$logs/smoke-result.txt"
+cat "$logs/console-bundle.sha256" >>"$logs/smoke-result.txt"

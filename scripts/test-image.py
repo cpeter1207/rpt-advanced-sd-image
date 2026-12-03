@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Test component pins and first-boot credential generation without mounting a disk."""
+
+import importlib.util
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from inputs import validate_release_manifest
+
+ROOT = Path(__file__).resolve().parents[1]
+PROVISION = ROOT / "overlay/usr/local/libexec/rpt-advanced-image/provision.py"
+spec = importlib.util.spec_from_file_location("image_provision", PROVISION)
+provision = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(provision)
+release_spec = importlib.util.spec_from_file_location("image_release", ROOT / "scripts/resolve-release.py")
+release = importlib.util.module_from_spec(release_spec)
+release_spec.loader.exec_module(release)
+
+
+class ImageInputs(unittest.TestCase):
+    def manifest(self, console="rpt-advanced-web-console", architecture="all"):
+        rows = []
+        for name, arch, repo in (
+            ("rpt-advanced", "arm64", "rpt_advanced"),
+            ("rpt-advanced-cli", "arm64", "rpt_advanced"),
+            ("rpt-advanced-console", architecture, console),
+        ):
+            rows.append({
+                "package": name, "version": "0.1.0~alpha1", "architecture": arch,
+                "sha256": "a" * 64, "source": "release",
+                "url": f"https://github.com/cpeter1207/{repo}/releases/download/v0.1.0/{name}_{arch}.deb",
+            })
+        return {"packages": rows, "sources": {
+            "release": {"url": "https://example.invalid/source.tar.gz", "sha256": "b" * 64}
+        }}
+
+    def test_requires_public_console_release_and_verifies_entire_cohort(self):
+        with tempfile.TemporaryDirectory() as directory:
+            manifest = Path(directory) / "packages.json"
+            for args, failure in (
+                ({"console": "rpt-advanced-console"}, "public release repository"),
+                ({"architecture": "amd64"}, "wrong architecture"),
+                ({}, ""),
+            ):
+                value = self.manifest(**args)
+                manifest.write_text(json.dumps(value), encoding="utf-8")
+                if failure:
+                    with self.assertRaisesRegex(ValueError, failure):
+                        validate_release_manifest(manifest)
+                else:
+                    self.assertEqual(validate_release_manifest(manifest), value)
+
+    def test_rejects_ambiguity_and_missing_corresponding_source(self):
+        with tempfile.TemporaryDirectory() as directory:
+            manifest = Path(directory) / "packages.json"
+            value = self.manifest()
+            value["packages"].append(value["packages"][0])
+            manifest.write_text(json.dumps(value), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "duplicate package"):
+                validate_release_manifest(manifest)
+            value["packages"].pop()
+            value["packages"][0]["source"] = "missing"
+            manifest.write_text(json.dumps(value), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "missing corresponding source"):
+                validate_release_manifest(manifest)
+
+    def test_appliance_keys_are_unique_and_restart_keeps_them(self):
+        ca_public = []
+        auth_keys = []
+        previous_mode = os.umask(0o077)
+        try:
+            for hostname in ("first.local", "second.local"):
+                with tempfile.TemporaryDirectory() as directory:
+                    cfg = Path(directory)
+                    credentials = cfg / "credentials"
+                    with patch.multiple(provision, CONFIG=cfg, CREDENTIALS=credentials):
+                        provision.make_certificates(hostname)
+                        ca = credentials / "ca.pem"
+                        store_key = credentials / provision.STORE_KEY
+                        ca_public.append(ca.read_bytes())
+                        auth_keys.append(store_key.read_bytes())
+                        self.assertEqual(len(auth_keys[-1]), 32)
+                        self.assertEqual(store_key.stat().st_mode & 0o077, 0)
+                        self.assertFalse((credentials / "ca.key").exists())
+                        subprocess.run(
+                            ["openssl", "verify", "-CAfile", ca, "-verify_hostname", hostname,
+                             credentials / "frontend.pem"], check=True, capture_output=True,
+                        )
+                        subprocess.run(
+                            ["openssl", "verify", "-CAfile", ca, "-purpose", "sslclient",
+                             credentials / "proxy-leaf.pem", credentials / "operator-leaf.pem"],
+                            check=True, capture_output=True,
+                        )
+                        provision.make_certificates(hostname)
+                        self.assertEqual(store_key.read_bytes(), auth_keys[-1])
+                        self.assertEqual(ca.read_bytes(), ca_public[-1])
+        finally:
+            os.umask(previous_mode)
+        self.assertNotEqual(ca_public[0], ca_public[1])
+        self.assertNotEqual(auth_keys[0], auth_keys[1])
+
+    def test_release_dispatch_pins_the_requested_component(self):
+        controller = "cpeter1207/rpt_advanced"
+        console = "cpeter1207/rpt-advanced-web-console"
+        pins = {controller: "v0.1.0", console: "v0.2.0"}
+        manifest = self.manifest()
+        requested = {
+            "repository": controller, "tag": pins[controller],
+            "release_manifest": "release-manifest.json", "manifest_sha256": "a" * 64,
+        }
+
+        def select(repository, tag):
+            self.assertEqual(tag, pins[controller] if repository == controller else None)
+            return {
+                "tag_name": pins[repository],
+                "published_at": "2026-12-03T00:00:00Z",
+                "assets": [{
+                    "id": 10 if repository == controller else 11,
+                    "name": "release-manifest.json", "digest": "sha256:" + "a" * 64,
+                    "browser_download_url": f"https://github.com/{repository}/releases/download/{pins[repository]}/release-manifest.json",
+                }],
+            }
+
+        def fetch(url, digest, target):
+            self.assertEqual(digest, "a" * 64)
+            is_console = "/rpt-advanced-web-console/" in url
+            rows = [row for row in manifest["packages"] if ("-console" in row["package"]) == is_console]
+            target.write_text(json.dumps(dict(manifest, packages=rows)), encoding="utf-8")
+
+        with patch.object(release, "select_release", select), patch.object(release, "fetch_verified", fetch):
+            packages, cohort = release.resolve([controller, console], requested)
+            self.assertEqual(cohort[controller]["tag"], "v0.1.0")
+            self.assertEqual(cohort[console]["tag"], "v0.2.0")
+            self.assertEqual({row["package"] for row in packages["packages"]},
+                             {"rpt-advanced", "rpt-advanced-cli", "rpt-advanced-console"})
+            with self.assertRaisesRegex(ValueError, "digest mismatch"):
+                release.resolve([controller, console], dict(requested, manifest_sha256="b" * 64))
+
+
+if __name__ == "__main__":
+    unittest.main()
