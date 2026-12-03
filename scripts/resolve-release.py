@@ -48,15 +48,15 @@ def combine(partials):
     packages = {}
     sources = {}
     for repository, partial in partials:
-        prefix = repository.lower().replace("/", ".") + "."
-        sources.update({prefix + key: item for key, item in partial["sources"].items()})
+        source = repository.lower().replace("/", ".")
+        sources[source] = partial["sources"][repository]
         for item in partial["packages"]:
             name = item["package"]
             if not (name in {"rpt-advanced", "rpt-advanced-cli", "rpt-advanced-console"}
                     or name.startswith(("lib", "rptadv-")) and not name.endswith(("-dev", "-dbg", "-dbgsym"))):
                 continue
             require(name not in packages, f"{name} is published by multiple configured components")
-            packages[name] = dict(item, source=prefix + item["source"])
+            packages[name] = dict(item, source=source)
     used_sources = {item["source"] for item in packages.values()}
     return {"packages": [packages[name] for name in sorted(packages)],
             "sources": {name: sources[name] for name in sorted(used_sources)}}
@@ -84,16 +84,15 @@ def resolve(repositories, requested):
                 require(not claimed or claimed == requested["manifest_sha256"], "manifest event digest mismatch")
                 claimed = requested["manifest_sha256"]
             require(sha_ok(claimed), f"missing release-manifest digest for {repository}")
-            approved_prefix = f"https://github.com/{repository.lower()}/releases/download/"
+            tag = release["tag_name"]
+            approved_prefix = f"https://github.com/{repository}/releases/download/{urllib.parse.quote(tag, safe='')}/"
             url = asset["browser_download_url"]
-            require(url.lower().startswith(approved_prefix), f"unexpected release URL: {repository}")
+            require(url.startswith(approved_prefix), f"unexpected release URL: {repository}")
             path = Path(directory) / f"{asset['id']}.json"
             fetch_verified(url, claimed, path)
-            partial = validate_release_manifest(path, require_cohort=False)
-            require(all(row["url"].lower().startswith(approved_prefix) for row in partial["packages"]),
-                    f"{repository} manifest lists binary assets outside the release repository")
+            partial = validate_release_manifest(path, component=(repository, tag))
             partials.append((repository, partial))
-            cohort[repository] = {"tag": release["tag_name"], "manifest_sha256": claimed,
+            cohort[repository] = {"tag": tag, "manifest_sha256": claimed,
                                   "published_at": release["published_at"]}
     return combine(partials), cohort
 

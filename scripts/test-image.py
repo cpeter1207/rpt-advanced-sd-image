@@ -127,11 +127,26 @@ class ImageInputs(unittest.TestCase):
                 }],
             }
 
-        def fetch(url, digest, target):
+        def fetch(url, digest, target, *, wrong_tag=None, wrong_source=False):
             self.assertEqual(digest, "a" * 64)
             is_console = "/rpt-advanced-web-console/" in url
+            repository = console if is_console else controller
+            base = f"https://github.com/{repository}/releases/download/{pins[repository]}"
             rows = [row for row in manifest["packages"] if ("-console" in row["package"]) == is_console]
-            target.write_text(json.dumps(dict(manifest, packages=rows)), encoding="utf-8")
+            target.write_text(json.dumps({
+                "repository": repository,
+                "tag": wrong_tag or pins[repository],
+                "packages": [
+                    dict(row, url=f"{base}/{row['package']}_{row['architecture']}.deb", source=repository)
+                    for row in rows
+                ],
+                "sources": {
+                    repository: {
+                        "url": f"{base}/source.tar.gz" if not wrong_source else "https://example.invalid/source.tar.gz",
+                        "sha256": "b" * 64,
+                    },
+                },
+            }), encoding="utf-8")
 
         with patch.object(release, "select_release", select), patch.object(release, "fetch_verified", fetch):
             packages, cohort = release.resolve([controller, console], requested)
@@ -139,8 +154,23 @@ class ImageInputs(unittest.TestCase):
             self.assertEqual(cohort[console]["tag"], "v0.2.0")
             self.assertEqual({row["package"] for row in packages["packages"]},
                              {"rpt-advanced", "rpt-advanced-cli", "rpt-advanced-console"})
+            self.assertEqual(set(packages["sources"]), {
+                "cpeter1207.rpt_advanced", "cpeter1207.rpt-advanced-web-console",
+            })
             with self.assertRaisesRegex(ValueError, "digest mismatch"):
                 release.resolve([controller, console], dict(requested, manifest_sha256="b" * 64))
+
+        with patch.object(release, "select_release", select):
+            for overrides, error in (
+                ({"wrong_tag": "v1.0.0"}, "manifest identifies a different release"),
+                ({"wrong_source": True}, "source asset does not belong to the release"),
+            ):
+                def bad_fetch(url, digest, target):
+                    fetch(url, digest, target, **overrides)
+
+                with patch.object(release, "fetch_verified", bad_fetch):
+                    with self.assertRaisesRegex(ValueError, error):
+                        release.resolve([controller, console], requested)
 
 
 if __name__ == "__main__":
