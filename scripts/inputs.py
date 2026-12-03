@@ -8,7 +8,7 @@ import json
 import re
 import subprocess
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 UPSTREAM = Path(__file__).resolve().parents[1] / "inputs/upstream.json"
 COHORT = {"rpt-advanced": "arm64", "rpt-advanced-console": "all", "rpt-advanced-cli": "arm64"}
@@ -41,16 +41,29 @@ def sha_ok(value):
     return isinstance(value, str) and re.fullmatch("[a-f0-9]{64}", value)
 
 
-def validate_release_manifest(path, *, require_cohort=True):
+def validate_release_manifest(path, *, component=None):
     manifest = read_json(path)
+    members = {"packages", "sources"}
+    if component:
+        members.update({"repository", "tag"})
     require(
-        isinstance(manifest, dict) and set(manifest) == {"packages", "sources"},
-        "manifest needs packages and sources",
+        isinstance(manifest, dict) and set(manifest) == members,
+        "manifest has unexpected members",
     )
     sources = manifest["sources"]
     require(isinstance(sources, dict) and sources, "corresponding source inventory is empty")
+    release_url = None
+    if component:
+        repository, tag = component
+        require(
+            (manifest["repository"], manifest["tag"]) == component,
+            "manifest identifies a different release",
+        )
+        require(set(sources) == {repository}, "release must identify its corresponding source")
+        release_url = f"https://github.com/{repository}/releases/download/{quote(tag, safe='')}/"
     for name, item in sources.items():
-        require(re.fullmatch(r"[a-z0-9][a-z0-9+_.-]*", name), "invalid source name")
+        if not component:
+            require(re.fullmatch(r"[a-z0-9][a-z0-9+_.-]*", name), "invalid source name")
         require(
             isinstance(item, dict)
             and set(item) == {"url", "sha256"}
@@ -58,6 +71,8 @@ def validate_release_manifest(path, *, require_cohort=True):
             and sha_ok(item["sha256"]),
             f"invalid corresponding source for {name}",
         )
+        if release_url:
+            require(item["url"].startswith(release_url), "source asset does not belong to the release")
     packages = manifest["packages"]
     require(isinstance(packages, list), "packages must be an array")
     names = {}
@@ -75,6 +90,8 @@ def validate_release_manifest(path, *, require_cohort=True):
         require(re.fullmatch(r"[A-Za-z0-9+.:~_-]+", item["version"]), f"invalid version: {name}")
         require(item["source"] in sources, f"missing corresponding source: {name}")
         require(https(item["url"]) and sha_ok(item["sha256"]), f"unverified package: {name}")
+        if release_url:
+            require(item["url"].startswith(release_url), "package asset does not belong to the release")
         if name == "rpt-advanced-console":
             require(item["url"].startswith(CONSOLE_RELEASE), "console must come from its public release repository")
         asset = Path(urlsplit(item["url"]).path).name
@@ -82,7 +99,7 @@ def validate_release_manifest(path, *, require_cohort=True):
         require(asset not in assets, f"duplicate asset name: {asset}")
         names[name] = item["architecture"]
         assets.add(asset)
-    if require_cohort:
+    if not component:
         require(all(names.get(name) == arch for name, arch in COHORT.items()), "missing controller, CLI, or console")
     return manifest
 

@@ -2,6 +2,7 @@
 name: Raspberry Pi SD image
 
 on:
+  pull_request:
   repository_dispatch:
     types: [rpt-advanced-component-released]
   schedule:
@@ -43,6 +44,7 @@ jobs:
 
   image:
     needs: preflight
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
     permissions:
