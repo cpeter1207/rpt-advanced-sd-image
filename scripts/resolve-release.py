@@ -11,7 +11,7 @@ import urllib.request
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from inputs import read_json, require, sha_ok, validate_release_manifest, fetch_verified
+from inputs import COHORT, read_json, require, sha_ok, validate_release_manifest, fetch_verified
 
 ASSET = "release-manifest.json"
 ROOT = Path(__file__).resolve().parents[1]
@@ -52,7 +52,7 @@ def combine(partials):
         sources[source] = partial["sources"][repository]
         for item in partial["packages"]:
             name = item["package"]
-            if not (name in {"rpt-advanced", "rpt-advanced-cli", "rpt-advanced-console"}
+            if not (name in COHORT
                     or name.startswith(("lib", "rptadv-")) and not name.endswith(("-dev", "-dbg", "-dbgsym"))):
                 continue
             require(name not in packages, f"{name} is published by multiple configured components")

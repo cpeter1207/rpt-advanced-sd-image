@@ -11,8 +11,16 @@ from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 UPSTREAM = Path(__file__).resolve().parents[1] / "inputs/upstream.json"
-COHORT = {"rpt-advanced": "arm64", "rpt-advanced-console": "all", "rpt-advanced-cli": "arm64"}
-CONSOLE_RELEASE = "https://github.com/cpeter1207/rpt-advanced-web-console/releases/download/"
+COHORT = {
+    "rpt-advanced": "arm64",
+    "rpt-advanced-console": "all",
+    "rpt-advanced-cli": "arm64",
+    "rpt-advanced-watchdog": "all",
+}
+PUBLIC_RELEASES = {
+    "rpt-advanced-console": "https://github.com/cpeter1207/rpt-advanced-web-console/releases/download/",
+    "rpt-advanced-watchdog": "https://github.com/cpeter1207/rpt-advanced-watchdog/releases/download/",
+}
 
 
 def require(condition, message):
@@ -92,15 +100,17 @@ def validate_release_manifest(path, *, component=None):
         require(https(item["url"]) and sha_ok(item["sha256"]), f"unverified package: {name}")
         if release_url:
             require(item["url"].startswith(release_url), "package asset does not belong to the release")
-        if name == "rpt-advanced-console":
-            require(item["url"].startswith(CONSOLE_RELEASE), "console must come from its public release repository")
+        if name in PUBLIC_RELEASES:
+            require(item["url"].startswith(PUBLIC_RELEASES[name]),
+                    f"{name} must come from its public release repository")
         asset = Path(urlsplit(item["url"]).path).name
         require(re.fullmatch(r"[A-Za-z0-9+._~-]+\.deb", asset), f"invalid asset name: {name}")
         require(asset not in assets, f"duplicate asset name: {asset}")
         names[name] = item["architecture"]
         assets.add(asset)
     if not component:
-        require(all(names.get(name) == arch for name, arch in COHORT.items()), "missing controller, CLI, or console")
+        for name, architecture in COHORT.items():
+            require(names.get(name) == architecture, f"missing required {architecture} package: {name}")
     return manifest
 
 

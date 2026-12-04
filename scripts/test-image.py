@@ -30,6 +30,7 @@ class ImageInputs(unittest.TestCase):
             ("rpt-advanced", "arm64", "rpt_advanced"),
             ("rpt-advanced-cli", "arm64", "rpt_advanced"),
             ("rpt-advanced-console", architecture, console),
+            ("rpt-advanced-watchdog", "all", "rpt-advanced-watchdog"),
         ):
             rows.append({
                 "package": name, "version": "0.1.0~alpha1", "architecture": arch,
@@ -55,6 +56,21 @@ class ImageInputs(unittest.TestCase):
                         validate_release_manifest(manifest)
                 else:
                     self.assertEqual(validate_release_manifest(manifest), value)
+
+    def test_requires_the_released_watchdog_package(self):
+        with tempfile.TemporaryDirectory() as directory:
+            manifest = Path(directory) / "packages.json"
+            value = self.manifest()
+            watchdog = value["packages"].pop()
+            manifest.write_text(json.dumps(value), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "rpt-advanced-watchdog"):
+                validate_release_manifest(manifest)
+
+            value["packages"].append(dict(watchdog, url=watchdog["url"].replace(
+                "/cpeter1207/rpt-advanced-watchdog/", "/other/watchdog/")))
+            manifest.write_text(json.dumps(value), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "watchdog must come from its public release"):
+                validate_release_manifest(manifest)
 
     def test_rejects_ambiguity_and_missing_corresponding_source(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -108,7 +124,8 @@ class ImageInputs(unittest.TestCase):
     def test_release_dispatch_pins_the_requested_component(self):
         controller = "cpeter1207/rpt_advanced"
         console = "cpeter1207/rpt-advanced-web-console"
-        pins = {controller: "v0.1.0", console: "v0.2.0"}
+        watchdog = "cpeter1207/rpt-advanced-watchdog"
+        pins = {controller: "v0.1.0", console: "v0.2.0", watchdog: "v0.1.0-alpha1"}
         manifest = self.manifest()
         requested = {
             "repository": controller, "tag": pins[controller],
@@ -121,7 +138,7 @@ class ImageInputs(unittest.TestCase):
                 "tag_name": pins[repository],
                 "published_at": "2026-12-03T00:00:00Z",
                 "assets": [{
-                    "id": 10 if repository == controller else 11,
+                    "id": list(pins).index(repository) + 10,
                     "name": "release-manifest.json", "digest": "sha256:" + "a" * 64,
                     "browser_download_url": f"https://github.com/{repository}/releases/download/{pins[repository]}/release-manifest.json",
                 }],
@@ -129,10 +146,9 @@ class ImageInputs(unittest.TestCase):
 
         def fetch(url, digest, target, *, wrong_tag=None, wrong_source=False):
             self.assertEqual(digest, "a" * 64)
-            is_console = "/rpt-advanced-web-console/" in url
-            repository = console if is_console else controller
+            repository = next(repo for repo in pins if url.startswith(f"https://github.com/{repo}/"))
             base = f"https://github.com/{repository}/releases/download/{pins[repository]}"
-            rows = [row for row in manifest["packages"] if ("-console" in row["package"]) == is_console]
+            rows = [row for row in manifest["packages"] if row["url"].startswith(f"https://github.com/{repository}/")]
             target.write_text(json.dumps({
                 "repository": repository,
                 "tag": wrong_tag or pins[repository],
@@ -149,16 +165,17 @@ class ImageInputs(unittest.TestCase):
             }), encoding="utf-8")
 
         with patch.object(release, "select_release", select), patch.object(release, "fetch_verified", fetch):
-            packages, cohort = release.resolve([controller, console], requested)
+            packages, cohort = release.resolve(list(pins), requested)
             self.assertEqual(cohort[controller]["tag"], "v0.1.0")
             self.assertEqual(cohort[console]["tag"], "v0.2.0")
+            self.assertEqual(cohort[watchdog]["tag"], "v0.1.0-alpha1")
             self.assertEqual({row["package"] for row in packages["packages"]},
-                             {"rpt-advanced", "rpt-advanced-cli", "rpt-advanced-console"})
+                             {"rpt-advanced", "rpt-advanced-cli", "rpt-advanced-console", "rpt-advanced-watchdog"})
             self.assertEqual(set(packages["sources"]), {
-                "cpeter1207.rpt_advanced", "cpeter1207.rpt-advanced-web-console",
+                "cpeter1207.rpt_advanced", "cpeter1207.rpt-advanced-web-console", "cpeter1207.rpt-advanced-watchdog",
             })
             with self.assertRaisesRegex(ValueError, "digest mismatch"):
-                release.resolve([controller, console], dict(requested, manifest_sha256="b" * 64))
+                release.resolve(list(pins), dict(requested, manifest_sha256="b" * 64))
 
         with patch.object(release, "select_release", select):
             for overrides, error in (
@@ -170,7 +187,7 @@ class ImageInputs(unittest.TestCase):
 
                 with patch.object(release, "fetch_verified", bad_fetch):
                     with self.assertRaisesRegex(ValueError, error):
-                        release.resolve([controller, console], requested)
+                        release.resolve(list(pins), requested)
 
 
 if __name__ == "__main__":
