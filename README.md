@@ -12,6 +12,12 @@ This image combines Raspberry Pi OS Lite 64-bit with RPT Advanced, its web conso
 
 The image starts with an empty controller site and no active transmitter, network registration, mailbox, custom role, or shared login. Site credentials and device assignments originate on the running appliance. If you skipped Imager user customization, create the first ordinary user at the local console and restart.
 
+The watchdog timer is enabled on the image. It monitors the controller, nginx,
+accounts, Wi-Fi, storage, and the appliance TLS certificates. For automatic
+renewal, configure a site issuer. The appliance discards its enrollment CA
+signing key. View watchdog activity with
+`journalctl -u rpt-advanced-watchdog.service`.
+
 ### Inbound services
 
 The image's nftables input policy allows the following from any IPv4 or IPv6 source. The management API's mTLS listener, account socket, OIDC listener, and OAuth2 proxy remain local.
@@ -37,11 +43,11 @@ bash scripts/build-image.sh packages.json .output/result
 bash scripts/smoke-image.sh .output/result/rpt-advanced-pi-arm64.img .output/smoke
 ```
 
-Release package manifests contain a `packages` array of `package`, `version`, `architecture`, `url`, `sha256`, and `source`. Each source identifier indexes a `sources` object with the corresponding source archive's `url` and `sha256`. The installer validates every binary against the digest and its actual Debian control metadata. The console package comes from a public release of `cpeter1207/rpt-advanced-web-console`.
+Release package manifests contain a `packages` array of `package`, `version`, `architecture`, `url`, `sha256`, and `source`. Each source identifier indexes a `sources` object with the corresponding source archive's `url` and `sha256`. The installer validates every binary against the digest and its actual Debian control metadata. The console and watchdog packages come from public releases of `cpeter1207/rpt-advanced-web-console` and `cpeter1207/rpt-advanced-watchdog`.
 
 Producers dispatch `rpt-advanced-component-released` after publishing `release-manifest.json`. The payload contains `repository`, `tag`, `release_manifest`, and `manifest_sha256`. The image build verifies that exact manifest and reconciles the other components. A scheduled reconciliation also sees public component releases when a dispatch is delayed or unavailable. Independent builds can finish out of order. The Pages job chooses the highest successful published image run.
 
-The QEMU test boots a disposable copy with a generic AArch64 kernel. It verifies key-based SSH, the actual controller and browser sign-in services, the firewall, HTTPS bundle bytes, unauthenticated API rejection, and a PAM-authenticated HAL request. The distributed Pi image retains its original Pi firmware and contains none of the VM's test credentials or generic kernel. Raspberry Pi firmware and radio hardware still require a physical device for acceptance testing.
+The QEMU test boots a disposable copy with a generic AArch64 kernel. It verifies key-based SSH, the actual controller and browser sign-in services, the firewall, HTTPS bundle bytes, unauthenticated API rejection, a PAM-authenticated HAL request, and the active watchdog timer. The distributed Pi image retains its original Pi firmware and contains none of the VM's test credentials or generic kernel. Raspberry Pi firmware and radio hardware still require a physical device for acceptance testing.
 
 The verified compressed image and checksum stay in GitHub Releases. GitHub Pages serves a small download index linking to those assets.
 

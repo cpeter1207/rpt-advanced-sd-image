@@ -81,7 +81,7 @@ in_image apt-get update
 in_image sh -ec '
     apt-get install -y --no-install-recommends \
         /run/rpt-image-packages/*.deb \
-        nginx nftables openssh-server avahi-daemon openssl sudo \
+        nginx nftables openssh-server avahi-daemon network-manager openssl sudo \
         python3-serial ca-certificates curl
     for login in rpt-console-proxy rpt-advanced-dex rpt-advanced-oauth; do
         if ! getent passwd "$login" >/dev/null; then
@@ -91,6 +91,10 @@ in_image sh -ec '
 '
 
 sudo cp -a -- "$repo/overlay/." "$target/"
+sudo install -o root -g root -m 0644 "$repo/inputs/watchdog.json" \
+    "$target/etc/rpt-advanced-watchdog/watchdog.json"
+sudo install -D -o root -g root -m 0644 "$repo/inputs/watchdog-image-order.conf" \
+    "$target/etc/systemd/system/rpt-advanced-watchdog.service.d/image-order.conf"
 sudo install -m 0755 "$build/sa818" "$target/usr/local/bin/sa818"
 sudo install -m 0755 "$build/dex" "$target/usr/local/bin/dex"
 sudo install -m 0755 "$build/oauth2-proxy" "$target/usr/local/bin/oauth2-proxy"
@@ -110,7 +114,7 @@ sudo systemctl --root="$target" enable \
     ssh.service avahi-daemon.service nftables.service \
     rpt-advanced-image-provision.service rpt-advanced-image-activate.service \
     rpt-advanced.service rpt-advanced-accounts.service nginx.service \
-    rpt-advanced-dex.service rpt-advanced-oauth.service
+    rpt-advanced-dex.service rpt-advanced-oauth.service rpt-advanced-watchdog.timer
 
 sudo install -d -m 0755 "$target/usr/local/share/doc/rpt-advanced-image"
 sudo install -m 0644 "$repo/COPYING" "$target/usr/local/share/doc/rpt-advanced-image/COPYING"

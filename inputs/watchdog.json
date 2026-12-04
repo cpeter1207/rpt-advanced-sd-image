@@ -1,0 +1,19 @@
+{
+  "controller": "rpt-advanced.service",
+  "services": [
+    {"unit": "rpt-advanced.service"},
+    {"unit": "nginx.service"},
+    {"unit": "rpt-advanced-accounts.service"}
+  ],
+  "disk": {
+    "cleanup": true,
+    "reboot_after_failed_start": true
+  },
+  "wifi": {"recover": true, "cycle": true},
+  "certificates": [
+    {"name": "console", "path": "/etc/rpt-advanced/nginx/frontend.pem"},
+    {"name": "controller-api", "path": "/etc/rpt_advanced/image-credentials/server-leaf.pem"},
+    {"name": "console-proxy", "path": "/etc/rpt-advanced/nginx/management-client.pem", "purpose": "sslclient"},
+    {"name": "operator-cli", "path": "/etc/rpt_advanced/cli/client.pem", "purpose": "sslclient"}
+  ]
+}

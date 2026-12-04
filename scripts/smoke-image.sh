@@ -112,7 +112,10 @@ done
     systemctl is-active --quiet rpt-advanced-oauth.service &&
     sudo nft list chain inet rpt_advanced_image input
     sudo nft list chain inet rpt_advanced_oidc require_console_proxy
-    dpkg-query -W rpt-advanced rpt-advanced-cli rpt-advanced-console
+    dpkg-query -W rpt-advanced rpt-advanced-cli rpt-advanced-console rpt-advanced-watchdog
+    systemctl is-enabled rpt-advanced-watchdog.timer
+    systemctl is-active rpt-advanced-watchdog.timer
+    sudo python3 -I /usr/libexec/rpt-advanced-watchdog/watchdog.py --check-only
     sudo rpt-advanced-cli get rpt:health' >"$logs/smoke-services.log"
 
 "${remote[@]}" 'cat /etc/rpt_advanced/appliance-ca.pem' >"$work/appliance-ca.pem"
@@ -138,6 +141,6 @@ api_status=$(curl --silent --show-error --output /dev/null --write-out '%{http_c
 # Use only the disposable VM password and never write it to the logs.
 "${remote[@]}" "install -m 0600 /dev/stdin /home/rpt-smoke/smoke-password" <"$work/password"
 "${remote[@]}" "python3 -I - $domain /home/rpt-smoke/smoke-password" <"$repo/scripts/smoke-login.py"
-printf '%s\n' 'PASS: ARM64 guest boot, SSH, HTTP redirect, HTTPS console, PAM sign-in, HAL authentication and firewall.' \
+printf '%s\n' 'PASS: ARM64 guest boot, SSH, HTTP redirect, HTTPS console, PAM sign-in, HAL authentication, firewall and watchdog timer.' \
     | tee "$logs/smoke-result.txt"
 cat "$logs/console-bundle.sha256" >>"$logs/smoke-result.txt"
