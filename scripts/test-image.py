@@ -121,6 +121,20 @@ class ImageInputs(unittest.TestCase):
         self.assertNotEqual(ca_public[0], ca_public[1])
         self.assertNotEqual(auth_keys[0], auth_keys[1])
 
+    def test_standalone_image_excludes_the_optional_asterisk_adapter(self):
+        controller = "cpeter1207/rpt_advanced"
+        rows = self.manifest()["packages"][:2]
+        rows += [dict(rows[0], package=name) for name in (
+            "app-rpt-advanced", "librptadv-control-asterisk-adapter1",
+            "librptadv-control-standalone-adapter1",
+        )]
+        manifest = {"packages": rows, "sources": {controller: {}}}
+        combined = release.combine([(controller, manifest)])
+        self.assertEqual(
+            {row["package"] for row in combined["packages"]},
+            {"rpt-advanced", "rpt-advanced-cli", "librptadv-control-standalone-adapter1"},
+        )
+
     def test_release_dispatch_pins_the_requested_component(self):
         controller = "cpeter1207/rpt_advanced"
         console = "cpeter1207/rpt-advanced-web-console"
