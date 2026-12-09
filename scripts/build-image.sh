@@ -51,6 +51,10 @@ sudo udevadm settle
 sudo growpart "$loop" 2
 sudo partx -u "$loop"
 sudo udevadm settle
+# The upstream filesystem can require a forced offline check before resizing.
+fsck_status=0
+sudo e2fsck -f -p "${loop}p2" || fsck_status=$?
+(( fsck_status <= 1 ))
 sudo resize2fs "${loop}p2"
 sudo mount "${loop}p2" "$target"
 sudo mount "${loop}p1" "$target/boot/firmware"
