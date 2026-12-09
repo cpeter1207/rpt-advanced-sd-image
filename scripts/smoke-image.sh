@@ -174,7 +174,9 @@ api_status=$(curl --silent --show-error --output /dev/null --write-out '%{http_c
 stage='verify browser PAM login and authenticated API'
 # Use only the disposable VM password and never write it to the logs.
 "${remote[@]}" "install -m 0600 /dev/stdin /home/rpt-smoke/smoke-password" <"$work/password"
-"${remote[@]}" "python3 -I - $domain /home/rpt-smoke/smoke-password" <"$repo/scripts/smoke-login.py"
+login_before=0
+"${remote[@]}" "python3 -I - $domain /home/rpt-smoke/smoke-password" <"$repo/scripts/smoke-login.py" || login_before=$?
+
 stage='verify scheduled and forced certificate renewal'
 # Exercise renewal on the disposable guest, trusting the original root.
 "${remote[@]}" 'sudo sh -se' <<'SH'
@@ -196,7 +198,12 @@ curl --fail --silent --show-error --cacert "$work/appliance-ca.pem" \
     --connect-to "$domain:443:127.0.0.1:10443" "https://$domain/" >"$work/renewed.html"
 cmp -- "$work/packaged.html" "$work/renewed.html"
 "${remote[@]}" "install -m 0600 /dev/stdin /home/rpt-smoke/smoke-password" <"$work/password"
+echo 'PASS: forced renewal, unchanged trust anchor, and HTTPS console after renewal.'
 "${remote[@]}" "python3 -I - $domain /home/rpt-smoke/smoke-password" <"$repo/scripts/smoke-login.py"
+if (( login_before != 0 )); then
+    echo 'Linux sign-in failed before renewal; the complete smoke test did not pass.' >&2
+    exit "$login_before"
+fi
 printf '%s\n' 'PASS: ARM64 guest boot, SSH, HTTP redirect, HTTPS console, PAM sign-in, HAL authentication, firewall, watchdog, and certificate renewal.' \
     | tee "$logs/smoke-result.txt"
 cat "$logs/console-bundle.sha256" >>"$logs/smoke-result.txt"

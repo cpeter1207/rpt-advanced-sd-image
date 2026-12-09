@@ -24,6 +24,25 @@ class LoginForm(HTMLParser):
             self.csrf = values["value"]
 
 
+def endpoint_name(url):
+    path = urllib.parse.urlsplit(url).path
+    if path in ("/", "/oidc/auth", "/oidc/approval", "/oidc/consent",
+                "/oidc/callback/pam", "/oidc/callback/pam/complete",
+                "/oauth2/callback", "/oauth2/start"):
+        return path
+    return "other endpoint"
+
+
+class RedirectTrace(urllib.request.HTTPRedirectHandler):
+    def __init__(self):
+        self.steps = []
+
+    def redirect_request(self, request, fp, code, message, headers, new_url):
+        self.steps.append(f"{code} {endpoint_name(new_url)}")
+        return super().redirect_request(request, fp, code, message, headers, new_url)
+
+
+
 def main():
     host = f"https://{sys.argv[1]}"
     password_path = Path(sys.argv[2])
@@ -32,7 +51,9 @@ def main():
     finally:
         password_path.unlink()
     context = ssl.create_default_context(cafile="/etc/rpt_advanced/appliance-ca.pem")
+    redirects = RedirectTrace()
     browser = urllib.request.build_opener(
+        redirects,
         urllib.request.ProxyHandler({}),
         urllib.request.HTTPSHandler(context=context),
         urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()),
@@ -49,18 +70,16 @@ def main():
     )
     with browser.open(request, timeout=10) as signed_in:
         if signed_in.geturl().rstrip("/") != host:
-            url = urllib.parse.urlsplit(signed_in.geturl())
-            path = url.path
-            endpoint = (
-                "unexpected host" if url.hostname != sys.argv[1]
-                else "Linux sign-in form" if path.startswith("/oidc/callback/pam")
-                else "identity provider" if path.startswith("/oidc/")
-                else "browser sign-in proxy" if path.startswith("/oauth2/")
-                else "console root with extra URL fields" if path == "/"
-                else "other local path"
+            endpoint = endpoint_name(signed_in.geturl())
+            body = signed_in.read(65536)
+            kind = (
+                "Dex consent form" if b'name="approval"' in body
+                else "Linux credentials rejected" if b"Linux username or password was rejected." in body
+                else "other response"
             )
             raise SystemExit(
-                f"Linux sign-in did not return to the console (HTTP {signed_in.status}, {endpoint})."
+                f"Linux sign-in stopped at {endpoint} (HTTP {signed_in.status}; {kind}). "
+                f"Redirects: {', '.join(redirects.steps)}"
             )
     request = urllib.request.Request(host + "/api/v1/", headers={"Accept": "application/hal+json"})
     with browser.open(request, timeout=10) as reply:
