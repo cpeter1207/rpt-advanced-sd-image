@@ -195,6 +195,7 @@ cmp -- "$work/appliance-ca.pem" "$work/renewed-ca.pem"
 curl --fail --silent --show-error --cacert "$work/appliance-ca.pem" \
     --connect-to "$domain:443:127.0.0.1:10443" "https://$domain/" >"$work/renewed.html"
 cmp -- "$work/packaged.html" "$work/renewed.html"
+"${remote[@]}" "install -m 0600 /dev/stdin /home/rpt-smoke/smoke-password" <"$work/password"
 "${remote[@]}" "python3 -I - $domain /home/rpt-smoke/smoke-password" <"$repo/scripts/smoke-login.py"
 printf '%s\n' 'PASS: ARM64 guest boot, SSH, HTTP redirect, HTTPS console, PAM sign-in, HAL authentication, firewall, watchdog, and certificate renewal.' \
     | tee "$logs/smoke-result.txt"

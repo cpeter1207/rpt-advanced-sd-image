@@ -49,7 +49,19 @@ def main():
     )
     with browser.open(request, timeout=10) as signed_in:
         if signed_in.geturl().rstrip("/") != host:
-            raise SystemExit("Linux sign-in did not return to the console.")
+            url = urllib.parse.urlsplit(signed_in.geturl())
+            path = url.path
+            endpoint = (
+                "unexpected host" if url.hostname != sys.argv[1]
+                else "Linux sign-in form" if path.startswith("/oidc/callback/pam")
+                else "identity provider" if path.startswith("/oidc/")
+                else "browser sign-in proxy" if path.startswith("/oauth2/")
+                else "console root with extra URL fields" if path == "/"
+                else "other local path"
+            )
+            raise SystemExit(
+                f"Linux sign-in did not return to the console (HTTP {signed_in.status}, {endpoint})."
+            )
     request = urllib.request.Request(host + "/api/v1/", headers={"Accept": "application/hal+json"})
     with browser.open(request, timeout=10) as reply:
         api = json.load(reply)
