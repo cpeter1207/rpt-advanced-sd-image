@@ -62,11 +62,19 @@ sudo install -o "$(id -u)" -g "$(id -g)" -m 0600 "$initrd" "$work/initrd.img"
 ssh-keygen -q -t ed25519 -N '' -f "$work/operator"
 openssl rand -hex 24 >"$work/password"
 password_hash=$(openssl passwd -6 -stdin <"$work/password")
-in_vm useradd --uid 1000 --user-group --create-home --shell /bin/bash --groups sudo rpt-smoke
-printf 'rpt-smoke:%s\n' "$password_hash" | in_vm chpasswd --encrypted
+if in_vm getent passwd pi >/dev/null; then
+    # Give the disposable card a userconf and let Raspberry Pi OS consume it.
+    printf 'rpt-smoke:%s\n' "$password_hash" | sudo tee "$root/boot/firmware/userconf.txt" >/dev/null
+    sudo systemctl --root="$root" enable userconfig.service
+    in_vm install -o pi -g pi -d -m 0700 /home/pi/.ssh
+    sudo install -o 1000 -g 1000 -m 0600 "$work/operator.pub" "$root/home/pi/.ssh/authorized_keys"
+else
+    in_vm useradd --uid 1000 --user-group --create-home --shell /bin/bash --groups sudo rpt-smoke
+    printf 'rpt-smoke:%s\n' "$password_hash" | in_vm chpasswd --encrypted
+    in_vm install -o rpt-smoke -g rpt-smoke -d -m 0700 /home/rpt-smoke/.ssh
+    sudo install -o 1000 -g 1000 -m 0600 "$work/operator.pub" "$root/home/rpt-smoke/.ssh/authorized_keys"
+fi
 unset password_hash
-in_vm install -o rpt-smoke -g rpt-smoke -d -m 0700 /home/rpt-smoke/.ssh
-sudo install -o 1000 -g 1000 -m 0600 "$work/operator.pub" "$root/home/rpt-smoke/.ssh/authorized_keys"
 printf '%s\n' 'rpt-smoke ALL=(ALL) NOPASSWD: ALL' | sudo tee "$root/etc/sudoers.d/99-rpt-image-smoke" >/dev/null
 sudo chmod 0440 "$root/etc/sudoers.d/99-rpt-image-smoke"
 printf '%s\n' rpt-image-smoke | sudo tee "$root/etc/hostname" >/dev/null

@@ -81,8 +81,6 @@ in_image() {
 
 [[ $(in_image dpkg --print-architecture) == arm64 ]]
 grep -q '^VERSION_CODENAME=trixie$' "$target/etc/os-release"
-echo 'Base image UID 1000 account (name, uid, home, shell):'
-in_image getent passwd 1000 | cut -d: -f1,3,6,7 || true
 in_image apt-get update
 in_image sh -ec '
     apt-get install -y --no-install-recommends \
@@ -155,13 +153,18 @@ else
     sudo rm -f -- "$target/usr/sbin/policy-rc.d"
 fi
 
-# The published image has no operator or selected site. First boot creates every key.
-if in_image getent passwd 1000 >/dev/null; then
-    echo "Image unexpectedly contains a normal user at UID 1000" >&2
-    login=$(in_image getent passwd 1000 | cut -d: -f1)
-    in_image getent passwd "$login" | cut -d: -f1,3,6,7
-    in_image passwd -S "$login" | cut -d' ' -f1,2
-    exit 1
+# Raspberry Pi OS ships a locked placeholder for Imager to rename. Never
+# allow a usable default login or an authorized key in the distributed image.
+first_user=$(in_image getent passwd 1000 || true)
+if [[ -n "$first_user" ]]; then
+    identity=$(cut -d: -f1,3,6,7 <<<"$first_user")
+    if [[ "$identity" != 'pi:1000:/home/pi:/usr/sbin/nologin' ||
+          $(in_image passwd -S pi | cut -d' ' -f2) != L ]] ||
+       sudo test -s "$target/home/pi/.ssh/authorized_keys" ||
+       sudo test -s "$target/home/pi/.ssh/authorized_keys2"; then
+        echo 'Image contains an unexpected or usable UID 1000 account' >&2
+        exit 1
+    fi
 fi
 for generated in rpt_advanced.service.json accounts.env image-credentials appliance-ca.pem image-provisioned; do
     if sudo test -e "$target/etc/rpt_advanced/$generated"; then

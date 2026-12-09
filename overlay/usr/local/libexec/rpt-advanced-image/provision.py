@@ -279,6 +279,11 @@ def main():
         print("Create the first Linux account with Raspberry Pi Imager or at the local console.")
         return
     owner = user.pw_name
+    if Path(user.pw_shell).name in {"nologin", "false"} or subprocess.check_output(
+        ["passwd", "-S", owner], text=True
+    ).split()[1] != "P":
+        print("Choose a Linux user and password in Raspberry Pi Imager before appliance enrollment.")
+        return
     hostname = Path("/etc/hostname").read_text(encoding="ascii").strip().lower()
     if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", owner):
         raise SystemExit("The first Linux username cannot be used for appliance enrolment.")
