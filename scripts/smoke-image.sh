@@ -189,6 +189,15 @@ python3 -I /usr/local/libexec/rpt-advanced-image/provision.py renew --force
 test "$(readlink active)" != "$old"
 test "$(sha256sum rpt-advanced.aead.image-key-1)" = "$store_before"
 test ! -e "$old"
+# Type=simple may return from restart before the controller opens the REST listener.
+for attempt in $(seq 1 30); do
+    if rpt-advanced-cli get rpt:health > /dev/null 2>&1; then
+        echo 'PASS: renewed CLI certificate reached the controller.'
+        exit 0
+    fi
+    sleep 1
+done
+systemctl show rpt-advanced.service -p ActiveState -p SubState -p Result >&2
 rpt-advanced-cli get rpt:health
 SH
 stage='verify original trust and browser login after renewal'

@@ -24,6 +24,23 @@ class LoginForm(HTMLParser):
             self.csrf = values["value"]
 
 
+
+class ConsentForm(HTMLParser):
+    request_id = None
+    approve = False
+
+    def handle_starttag(self, tag, fields):
+        if tag != "input":
+            return
+        values = dict(fields)
+        if values.get("type") != "hidden":
+            return
+        if values.get("name") == "req":
+            self.request_id = values.get("value")
+        elif values.get("name") == "approval" and values.get("value") == "approve":
+            self.approve = True
+
+
 def endpoint_name(url):
     path = urllib.parse.urlsplit(url).path
     if path in ("/", "/oidc/auth", "/oidc/approval", "/oidc/consent",
@@ -69,18 +86,21 @@ def main():
         headers={"Origin": host, "Content-Type": "application/x-www-form-urlencoded"},
     )
     with browser.open(request, timeout=10) as signed_in:
-        if signed_in.geturl().rstrip("/") != host:
-            endpoint = endpoint_name(signed_in.geturl())
-            body = signed_in.read(65536)
-            kind = (
-                "Dex consent form" if b'name="approval"' in body
-                else "Linux credentials rejected" if b"Linux username or password was rejected." in body
-                else "other response"
-            )
-            raise SystemExit(
-                f"Linux sign-in stopped at {endpoint} (HTTP {signed_in.status}; {kind}). "
-                f"Redirects: {', '.join(redirects.steps)}"
-            )
+        destination, status = signed_in.geturl(), signed_in.status
+        body = signed_in.read(65536) if destination.rstrip("/") != host else b""
+    if destination.split("?", 1)[0] == host + "/oidc/approval":
+        consent = ConsentForm()
+        consent.feed(body.decode())
+        if consent.request_id and consent.approve:
+            # Follow the same first-party Grant Access action as a browser user.
+            fields = urllib.parse.urlencode({"req": consent.request_id, "approval": "approve"})
+            with browser.open(urllib.request.Request(destination, data=fields.encode()), timeout=10) as page:
+                destination, status = page.geturl(), page.status
+    if destination.rstrip("/") != host:
+        raise SystemExit(
+            f"Linux sign-in stopped at {endpoint_name(destination)} (HTTP {status}). "
+            f"Redirects: {', '.join(redirects.steps)}"
+        )
     request = urllib.request.Request(host + "/api/v1/", headers={"Accept": "application/hal+json"})
     with browser.open(request, timeout=10) as reply:
         api = json.load(reply)
