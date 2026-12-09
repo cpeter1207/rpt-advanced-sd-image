@@ -172,10 +172,44 @@ api_status=$(curl --silent --show-error --output /dev/null --write-out '%{http_c
 [[ "$api_status" == 401 ]]
 
 stage='verify browser PAM login and authenticated API'
-# Use only the disposable VM password and never write it to the logs.
-"${remote[@]}" "install -m 0600 /dev/stdin /home/rpt-smoke/smoke-password" <"$work/password"
+# Enable diagnostics only in the disposable guest; report classified errors, never raw logs.
+"${remote[@]}" 'sudo sh -se' <<'SH'
+grep -qx 'standard_logging = false' /etc/rpt_advanced/oauth2-proxy.cfg
+sed -i 's/^standard_logging = false$/standard_logging = true/' /etc/rpt_advanced/oauth2-proxy.cfg
+systemctl restart rpt-advanced-oauth.service
+for attempt in $(seq 1 25); do
+    if curl -fsS http://127.0.0.1:4180/ping > /dev/null 2>&1; then exit 0; fi
+    sleep 1
+done
+exit 1
+SH
+browser_sign_in() {
+    local result
+    "${remote[@]}" "install -m 0600 /dev/stdin /home/rpt-smoke/smoke-password" <"$work/password" || return
+    if "${remote[@]}" "python3 -I - $domain /home/rpt-smoke/smoke-password" <"$repo/scripts/smoke-login.py"; then
+        return 0
+    else
+        result=$?
+    fi
+    "${remote[@]}" 'sudo sh -se' <<'SH'
+journalctl -u rpt-advanced-oauth.service --since '2 minutes ago' --no-pager -o cat |
+    awk '{
+      s = tolower($0)
+      if (s ~ /error redeeming code/) print "OAuth: code redemption failed"
+      if (s ~ /error creating session/) print "OAuth: session enrichment failed"
+      if (s ~ /error saving session/) print "OAuth: session storage failed"
+      if (s ~ /error while parsing oauth2 state/) print "OAuth: callback state could not be parsed"
+      if (s ~ /x509|unknown authority/) print "OAuth: TLS trust or certificate verification failed"
+      if (s ~ /invalid_client|client authentication failed/) print "OAuth: provider rejected client authentication"
+      if (s ~ /invalid_grant|code verifier/) print "OAuth: provider rejected the grant or verifier"
+      if (s ~ /no such host|connection refused|connection reset|i\/o timeout/) print "OAuth: provider network connection failed"
+      if (s ~ /does not have an email|did not have an email|set an email|failed to get email|email claim/) print "OAuth: required email claim could not be found"
+    }' | sort -u
+SH
+    return "$result"
+}
 login_before=0
-"${remote[@]}" "python3 -I - $domain /home/rpt-smoke/smoke-password" <"$repo/scripts/smoke-login.py" || login_before=$?
+browser_sign_in || login_before=$?
 
 stage='verify scheduled and forced certificate renewal'
 # Exercise renewal on the disposable guest, trusting the original root.
@@ -206,9 +240,8 @@ cmp -- "$work/appliance-ca.pem" "$work/renewed-ca.pem"
 curl --fail --silent --show-error --cacert "$work/appliance-ca.pem" \
     --connect-to "$domain:443:127.0.0.1:10443" "https://$domain/" >"$work/renewed.html"
 cmp -- "$work/packaged.html" "$work/renewed.html"
-"${remote[@]}" "install -m 0600 /dev/stdin /home/rpt-smoke/smoke-password" <"$work/password"
 echo 'PASS: forced renewal, unchanged trust anchor, and HTTPS console after renewal.'
-"${remote[@]}" "python3 -I - $domain /home/rpt-smoke/smoke-password" <"$repo/scripts/smoke-login.py"
+browser_sign_in
 if (( login_before != 0 )); then
     echo 'Linux sign-in failed before renewal; the complete smoke test did not pass.' >&2
     exit "$login_before"

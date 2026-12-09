@@ -6,6 +6,7 @@ import http.cookiejar
 import json
 import ssl
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 from html.parser import HTMLParser
@@ -94,8 +95,11 @@ def main():
         if consent.request_id and consent.approve:
             # Follow the same first-party Grant Access action as a browser user.
             fields = urllib.parse.urlencode({"req": consent.request_id, "approval": "approve"})
-            with browser.open(urllib.request.Request(destination, data=fields.encode()), timeout=10) as page:
-                destination, status = page.geturl(), page.status
+            try:
+                with browser.open(urllib.request.Request(destination, data=fields.encode()), timeout=10) as page:
+                    destination, status = page.geturl(), page.status
+            except urllib.error.HTTPError as error:
+                destination, status = error.geturl(), error.code
     if destination.rstrip("/") != host:
         raise SystemExit(
             f"Linux sign-in stopped at {endpoint_name(destination)} (HTTP {status}). "
