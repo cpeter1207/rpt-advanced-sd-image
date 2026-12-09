@@ -154,7 +154,7 @@ stage='compare served and packaged console HTML'
 "${remote[@]}" 'cat /usr/share/rpt-advanced-console/www/index.html' >"$work/packaged.html"
 cmp -- "$work/packaged.html" "$work/browser.html"
 stage='locate console JavaScript asset'
-bundle=$(sed -nE 's|.*src="(/assets/[A-Za-z0-9._-]+\.js)".*|\1|p' "$work/browser.html" | sed -n '1p')
+bundle=$(sed -nE 's|.*src="(\.)?(/assets/[A-Za-z0-9._-]+\.js)".*|\2|p' "$work/browser.html" | sed -n '1p')
 [[ "$bundle" =~ ^/assets/[A-Za-z0-9._-]+\.js$ ]]
 stage='fetch and compare console JavaScript asset'
 curl --fail --silent --show-error --cacert "$work/appliance-ca.pem" \
