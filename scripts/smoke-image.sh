@@ -197,6 +197,22 @@ journalctl -u rpt-advanced-oauth.service --since '2 minutes ago' --no-pager -o c
       s = tolower($0)
       if (s ~ /error redeeming code/) print "OAuth: code redemption failed"
       if (s ~ /error creating session/) print "OAuth: session enrichment failed"
+      if (s ~ /token exchange failed/) print "OAuth: provider token exchange failed"
+      if (s ~ /cannot fetch token/) print "OAuth: provider returned an unsuccessful token response"
+      if (s ~ /400 bad request|invalid_request/) print "OAuth: provider considered the token request invalid"
+      if (s ~ /401 unauthorized|invalid client credentials/) print "OAuth: token request was unauthorized"
+      if (s ~ /403 forbidden/) print "OAuth: token request was forbidden"
+      if (s ~ /404 not found/) print "OAuth: provider endpoint was not found"
+      if (s ~ /405 method not allowed/) print "OAuth: provider rejected the token request method"
+      if (s ~ /502 bad gateway|504 gateway timeout/) print "OAuth: reverse-proxy upstream failed"
+      if (s ~ /context deadline exceeded|client.timeout|tls handshake/) print "OAuth: token endpoint timed out or failed TLS handshake"
+      if (s ~ /could not verify id_token|id token verification|signature/) print "OAuth: returned ID token did not verify"
+      if (s ~ /did not contain an id_token/) print "OAuth: provider returned no ID token"
+      if (s ~ /unmarshal|decod|invalid character|expected content-type/) print "OAuth: provider response could not be decoded"
+      if (s ~ /redirect.uri|redirect url/) print "OAuth: the provider reported a redirect URL issue"
+      if (s ~ /unsupported_grant_type|invalid_scope|unsupported media type/) print "OAuth: provider rejected scope, grant type, or request format"
+      if (s ~ /unexpected eof|unexpected end/) print "OAuth: provider closed the response early"
+      if (s ~ /nonce|audience|issuer|subject|claim/) print "OAuth: callback reference or token claim validation failed"
       if (s ~ /error saving session/) print "OAuth: session storage failed"
       if (s ~ /error while parsing oauth2 state/) print "OAuth: callback state could not be parsed"
       if (s ~ /x509|unknown authority/) print "OAuth: TLS trust or certificate verification failed"
@@ -204,6 +220,15 @@ journalctl -u rpt-advanced-oauth.service --since '2 minutes ago' --no-pager -o c
       if (s ~ /invalid_grant|code verifier/) print "OAuth: provider rejected the grant or verifier"
       if (s ~ /no such host|connection refused|connection reset|i\/o timeout/) print "OAuth: provider network connection failed"
       if (s ~ /does not have an email|did not have an email|set an email|failed to get email|email claim/) print "OAuth: required email claim could not be found"
+    }' | sort -u
+journalctl -u rpt-advanced-dex.service --since '2 minutes ago' --no-pager -o cat |
+    awk '{
+      s = tolower($0)
+      if (s ~ /invalid client|invalid_client|client authentication/) print "Dex: client authentication rejected"
+      if (s ~ /code challenge|code verifier|pkce/) print "Dex: verifier or challenge status was logged"
+      if (s ~ /failed.*token|error.*token/) print "Dex: provider logged a token error"
+      if (s ~ /failed.*(code|grant)|invalid_grant/) print "Dex: authorization grant or code error was logged"
+      if (s ~ /redirect uri|redirect_uri/) print "Dex: redirect URI status was logged"
     }' | sort -u
 SH
     return "$result"
