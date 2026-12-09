@@ -13,9 +13,13 @@ This image combines Raspberry Pi OS Lite 64-bit with RPT Advanced, its web conso
 The image starts with an empty controller site and no active transmitter, network registration, mailbox, custom role, or shared login. Site credentials and device assignments originate on the running appliance. If you skipped Imager user customization, create the first ordinary user at the local console and restart.
 
 The watchdog timer is enabled on the image. It monitors the controller, nginx,
-accounts, Wi-Fi, storage, and the appliance TLS certificates. For automatic
-renewal, configure a site issuer. The appliance discards its enrollment CA
-signing key. View watchdog activity with
+accounts, Wi-Fi, storage, and the appliance TLS certificates. Each Pi generates
+its own long-lived root on first boot. Trust that root once. A systemd timer checks
+daily and renews the issuing CA, console, and REST credentials at 90 days, before
+their 120-day validity ends. Renewing those certificates does not replace the
+trusted root, but briefly restarts the controller to load the new credentials.
+The root signing key stays on its Pi and is readable only by root. View renewal
+activity with `journalctl -u rpt-advanced-image-renew.service` and watchdog activity with
 `journalctl -u rpt-advanced-watchdog.service`.
 
 ### Inbound services

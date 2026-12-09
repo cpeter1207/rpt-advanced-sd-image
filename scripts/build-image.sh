@@ -118,7 +118,8 @@ sudo systemctl --root="$target" enable \
     ssh.service avahi-daemon.service nftables.service \
     rpt-advanced-image-provision.service rpt-advanced-image-activate.service \
     rpt-advanced.service rpt-advanced-accounts.service nginx.service \
-    rpt-advanced-dex.service rpt-advanced-oauth.service rpt-advanced-watchdog.timer
+    rpt-advanced-dex.service rpt-advanced-oauth.service rpt-advanced-watchdog.timer \
+    rpt-advanced-image-renew.timer
 
 sudo install -d -m 0755 "$target/usr/local/share/doc/rpt-advanced-image"
 sudo install -m 0644 "$repo/COPYING" "$target/usr/local/share/doc/rpt-advanced-image/COPYING"
@@ -153,9 +154,16 @@ else
 fi
 
 # The published image has no operator or selected site. First boot creates every key.
-[[ -z $(in_image getent passwd 1000 || true) ]]
-sudo test ! -e "$target/etc/rpt_advanced/rpt_advanced.service.json"
-sudo test ! -e "$target/etc/rpt_advanced/accounts.env"
+if in_image getent passwd 1000 >/dev/null; then
+    echo "Image unexpectedly contains a normal user at UID 1000" >&2
+    exit 1
+fi
+for generated in rpt_advanced.service.json accounts.env image-credentials appliance-ca.pem image-provisioned; do
+    if sudo test -e "$target/etc/rpt_advanced/$generated"; then
+        printf 'Image unexpectedly contains generated appliance material: %s\n' "$generated" >&2
+        exit 1
+    fi
+done
 sudo rm -f -- "$target/etc/ssh/"ssh_host_* "$target/var/lib/systemd/random-seed"
 sudo truncate -s 0 "$target/etc/machine-id"
 sudo sync

@@ -115,6 +115,8 @@ done
     dpkg-query -W rpt-advanced rpt-advanced-cli rpt-advanced-console rpt-advanced-watchdog
     systemctl is-enabled rpt-advanced-watchdog.timer
     systemctl is-active rpt-advanced-watchdog.timer
+    systemctl is-enabled rpt-advanced-image-renew.timer
+    systemctl is-active rpt-advanced-image-renew.timer
     sudo python3 -I /usr/libexec/rpt-advanced-watchdog/watchdog.py --check-only
     sudo rpt-advanced-cli get rpt:health' >"$logs/smoke-services.log"
 
@@ -141,6 +143,25 @@ api_status=$(curl --silent --show-error --output /dev/null --write-out '%{http_c
 # Use only the disposable VM password and never write it to the logs.
 "${remote[@]}" "install -m 0600 /dev/stdin /home/rpt-smoke/smoke-password" <"$work/password"
 "${remote[@]}" "python3 -I - $domain /home/rpt-smoke/smoke-password" <"$repo/scripts/smoke-login.py"
-printf '%s\n' 'PASS: ARM64 guest boot, SSH, HTTP redirect, HTTPS console, PAM sign-in, HAL authentication, firewall and watchdog timer.' \
+# Exercise renewal on the disposable guest, trusting the original root.
+"${remote[@]}" 'sudo sh -se' <<'SH'
+cd /etc/rpt_advanced/image-credentials
+old=$(readlink active)
+store_before=$(sha256sum rpt-advanced.aead.image-key-1)
+systemctl start rpt-advanced-image-renew.service
+test "$(readlink active)" = "$old"
+python3 -I /usr/local/libexec/rpt-advanced-image/provision.py renew --force
+test "$(readlink active)" != "$old"
+test "$(sha256sum rpt-advanced.aead.image-key-1)" = "$store_before"
+test ! -e "$old"
+rpt-advanced-cli get rpt:health
+SH
+"${remote[@]}" 'cat /etc/rpt_advanced/appliance-ca.pem' >"$work/renewed-ca.pem"
+cmp -- "$work/appliance-ca.pem" "$work/renewed-ca.pem"
+curl --fail --silent --show-error --cacert "$work/appliance-ca.pem" \
+    --connect-to "$domain:443:127.0.0.1:10443" "https://$domain/" >"$work/renewed.html"
+cmp -- "$work/packaged.html" "$work/renewed.html"
+"${remote[@]}" "python3 -I - $domain /home/rpt-smoke/smoke-password" <"$repo/scripts/smoke-login.py"
+printf '%s\n' 'PASS: ARM64 guest boot, SSH, HTTP redirect, HTTPS console, PAM sign-in, HAL authentication, firewall, watchdog, and certificate renewal.' \
     | tee "$logs/smoke-result.txt"
 cat "$logs/console-bundle.sha256" >>"$logs/smoke-result.txt"
