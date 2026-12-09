@@ -1,0 +1,78 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+name: Raspberry Pi baseline boot test
+
+on:
+  push:
+    branches:
+      - codex/sd-image-baseline-20261209
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify the input contract, first-boot certificates and scripts
+        run: |
+          python3 -B scripts/test-image.py
+          for script in scripts/*.sh; do bash -n "$script"; done
+          sh -n overlay/usr/local/libexec/rpt-advanced-image/activate
+
+  image:
+    needs: preflight
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Resolve and lock released packages
+        id: cohort
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .output/input
+          python3 scripts/resolve-release.py --output .output/input/packages.json --cohort .output/input/cohort.json
+      - name: Install native image and test tools
+        run: |
+          sudo apt-get -q update
+          sudo apt-get -q install -y --no-install-recommends \
+            cloud-guest-utils e2fsprogs qemu-system-arm openssh-client curl xz-utils
+      - name: Build the SD image
+        run: bash scripts/build-image.sh .output/input/packages.json .output/result
+      - name: Boot and exercise the built image
+        run: bash scripts/smoke-image.sh .output/result/rpt-advanced-pi-arm64.img .output/smoke
+      - name: Record smoke-test output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: image-verification-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .output/smoke/
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Compress and checksum the verified image
+        shell: bash
+        run: |
+          set -euo pipefail
+          install -m 0644 .output/input/cohort.json .output/result/cohort.json
+          install -m 0644 inputs/upstream.json .output/result/upstream.json
+          install -m 0644 .output/smoke/smoke-result.txt .output/result/verification.txt
+          cd .output/result
+          xz --threads=2 -6 rpt-advanced-pi-arm64.img
+          test "$(stat --format=%s rpt-advanced-pi-arm64.img.xz)" -lt 2147483648
+          sha256sum rpt-advanced-pi-arm64.img.xz packages.json cohort.json upstream.json \
+            debian-package-inventory.tsv verification.txt >SHA256SUMS
+      - name: Store a candidate for manual testing
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rpt-advanced-pi-arm64-${{ github.run_id }}
+          path: .output/result/
+          retention-days: 7
+          compression-level: 0
