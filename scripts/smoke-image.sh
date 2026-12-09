@@ -93,7 +93,7 @@ qemu-system-aarch64 -machine virt -cpu cortex-a72 -accel tcg,thread=multi -m 204
     -kernel "$work/vmlinuz" -initrd "$work/initrd.img" \
     -append "root=UUID=$root_uuid console=ttyAMA0 rw rootwait" \
     -netdev 'user,id=net,hostfwd=tcp:127.0.0.1:10022-:22,hostfwd=tcp:127.0.0.1:10080-:80,hostfwd=tcp:127.0.0.1:10443-:443' \
-    -device virtio-net-pci,netdev=net >"$logs/smoke-qemu.log" 2>&1 &
+    -device virtio-net-pci,netdev=net,romfile= >"$logs/smoke-qemu.log" 2>&1 &
 emulator=$!
 
 remote=(ssh -T -i "$work/operator" -p 10022 -o BatchMode=yes -o ConnectTimeout=3
@@ -101,7 +101,12 @@ remote=(ssh -T -i "$work/operator" -p 10022 -o BatchMode=yes -o ConnectTimeout=3
         rpt-smoke@127.0.0.1)
 
 for _ in {1..72}; do
-    kill -0 "$emulator"
+    if ! kill -0 "$emulator" 2>/dev/null; then
+        echo 'The direct-kernel QEMU guest exited before becoming ready.' >&2
+        cat "$logs/smoke-qemu.log" >&2
+        tail -60 "$logs/smoke-serial.log" >&2
+        exit 1
+    fi
     if "${remote[@]}" 'sudo test -f /var/lib/rpt-advanced/image-activated &&
         systemctl is-active --quiet rpt-advanced-oauth.service' 2>/dev/null; then
         break
