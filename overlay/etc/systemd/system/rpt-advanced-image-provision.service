@@ -2,7 +2,8 @@
 [Unit]
 Description=Enroll the RPT Advanced appliance
 Wants=network-online.target
-After=network-online.target userconfig.service cloud-final.service
+# The account is available before cloud-final, which runs after multi-user.target.
+After=network-online.target cloud-config.service userconfig.service
 Before=rpt-advanced.service rpt-advanced-accounts.service nginx.service rpt-advanced-dex.service rpt-advanced-oauth.service
 ConditionPathExists=!/etc/rpt_advanced/image-provisioned
 
