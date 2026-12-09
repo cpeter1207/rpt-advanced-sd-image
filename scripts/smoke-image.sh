@@ -55,6 +55,11 @@ in_vm apt-get install -y --no-install-recommends linux-image-arm64 >>"$logs/smok
 kernel=$(sudo find "$root/boot" -maxdepth 1 -type f -name 'vmlinuz-*-arm64' -print | sort -V | tail -1)
 [[ -n "$kernel" ]]
 initrd=${kernel/vmlinuz-/initrd.img-}
+# The Pi's initramfs defaults target its physical storage, not QEMU's disk.
+printf '%s\n' virtio_pci virtio_blk virtio_net | sudo tee -a "$root/etc/initramfs-tools/modules" >/dev/null
+in_vm update-initramfs -u -k "${kernel##*/vmlinuz-}" >>"$logs/smoke-kernel.log" 2>&1
+in_vm lsinitramfs "/boot/${initrd##*/}" >"$logs/smoke-initramfs.log"
+grep -Eq '/virtio_blk\.ko(\.(xz|zst|gz))?$' "$logs/smoke-initramfs.log"
 test -f "$initrd"
 sudo install -o "$(id -u)" -g "$(id -g)" -m 0600 "$kernel" "$work/vmlinuz"
 sudo install -o "$(id -u)" -g "$(id -g)" -m 0600 "$initrd" "$work/initrd.img"
