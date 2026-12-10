@@ -24,6 +24,26 @@ class LoginForm(HTMLParser):
             self.csrf = values["value"]
 
 
+
+def endpoint_name(url):
+    path = urllib.parse.urlsplit(url).path
+    if path in ("/", "/oidc/auth", "/oidc/approval", "/oidc/consent",
+                "/oidc/callback/pam", "/oidc/callback/pam/complete",
+                "/oauth2/callback", "/oauth2/start"):
+        return path
+    return "other endpoint"
+
+
+class RedirectTrace(urllib.request.HTTPRedirectHandler):
+    def __init__(self):
+        self.steps = []
+
+    def redirect_request(self, request, fp, code, message, headers, new_url):
+        self.steps.append(f"{code} {endpoint_name(new_url)}")
+        return super().redirect_request(request, fp, code, message, headers, new_url)
+
+
+
 def main():
     host = f"https://{sys.argv[1]}"
     password_path = Path(sys.argv[2])
@@ -32,12 +52,14 @@ def main():
     finally:
         password_path.unlink()
     context = ssl.create_default_context(cafile="/etc/rpt_advanced/appliance-ca.pem")
+    redirects = RedirectTrace()
     browser = urllib.request.build_opener(
+        redirects,
         urllib.request.ProxyHandler({}),
         urllib.request.HTTPSHandler(context=context),
         urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()),
     )
-    with browser.open(host + "/oauth2/start?rd=%2F", timeout=10) as page:
+    with browser.open(host + "/oauth2/start?rd=%2F", timeout=30) as page:
         form = LoginForm()
         form.feed(page.read(65536).decode())
     if not form.action or not form.action.startswith("/oidc/callback/pam?") or not form.csrf:
@@ -47,11 +69,17 @@ def main():
         host + form.action, data=fields.encode(),
         headers={"Origin": host, "Content-Type": "application/x-www-form-urlencoded"},
     )
-    with browser.open(request, timeout=10) as signed_in:
-        if signed_in.geturl().rstrip("/") != host:
-            raise SystemExit("Linux sign-in did not return to the console.")
+    with browser.open(request, timeout=30) as signed_in:
+        destination, status = signed_in.geturl(), signed_in.status
+    if destination.split("?", 1)[0] in (host + "/oidc/approval", host + "/oidc/consent"):
+        raise SystemExit("Linux sign-in unexpectedly required a second consent action.")
+    if destination.rstrip("/") != host:
+        raise SystemExit(
+            f"Linux sign-in stopped at {endpoint_name(destination)} (HTTP {status}). "
+            f"Redirects: {', '.join(redirects.steps)}"
+        )
     request = urllib.request.Request(host + "/api/v1/", headers={"Accept": "application/hal+json"})
-    with browser.open(request, timeout=10) as reply:
+    with browser.open(request, timeout=30) as reply:
         api = json.load(reply)
     if "rpt:access-users" not in api.get("_links", {}):
         raise SystemExit("The signed-in Linux owner did not receive its controller authority.")

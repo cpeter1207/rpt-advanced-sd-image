@@ -103,14 +103,15 @@ class ImageInputs(unittest.TestCase):
                         auth_keys.append(store_key.read_bytes())
                         self.assertEqual(len(auth_keys[-1]), 32)
                         self.assertEqual(store_key.stat().st_mode & 0o077, 0)
-                        self.assertFalse((credentials / "ca.key").exists())
+                        self.assertEqual((credentials / "root.key").stat().st_mode & 0o077, 0)
+                        active = credentials / "active"
                         subprocess.run(
-                            ["openssl", "verify", "-CAfile", ca, "-verify_hostname", hostname,
-                             credentials / "frontend.pem"], check=True, capture_output=True,
+                            ["openssl", "verify", "-CAfile", ca, "-untrusted", active / "issuer.pem",
+                             "-verify_hostname", hostname, active / "frontend.pem"], check=True, capture_output=True,
                         )
                         subprocess.run(
-                            ["openssl", "verify", "-CAfile", ca, "-purpose", "sslclient",
-                             credentials / "proxy-leaf.pem", credentials / "operator-leaf.pem"],
+                            ["openssl", "verify", "-CAfile", ca, "-untrusted", active / "issuer.pem",
+                             "-purpose", "sslclient", active / "proxy-leaf.pem", active / "operator-leaf.pem"],
                             check=True, capture_output=True,
                         )
                         provision.make_certificates(hostname)
@@ -120,6 +121,56 @@ class ImageInputs(unittest.TestCase):
             os.umask(previous_mode)
         self.assertNotEqual(ca_public[0], ca_public[1])
         self.assertNotEqual(auth_keys[0], auth_keys[1])
+
+    def test_first_boot_and_renewal_share_one_trusted_root(self):
+        from time import time
+
+        with tempfile.TemporaryDirectory() as directory:
+            cfg = Path(directory)
+            credentials = cfg / "credentials"
+            with patch.multiple(provision, CONFIG=cfg, CREDENTIALS=credentials):
+                provision.make_certificates("radio.local")
+                active = credentials / "active"
+                self.assertTrue(active.is_symlink(), "renewal needs a replaceable certificate generation")
+                ca = credentials / "ca.pem"
+                root = ca.read_bytes()
+                store_key = (credentials / provision.STORE_KEY).read_bytes()
+                first = active.resolve()
+                first_cert = (first / "frontend.pem").read_bytes()
+
+                self.assertFalse(provision.certificates_due())
+                self.assertFalse(provision.certificates_due(now=time() + 89 * 86400))
+                self.assertTrue(provision.certificates_due(now=time() + 90 * 86400))
+                provision.make_certificates("radio.local", renew=True)
+                self.assertNotEqual(active.resolve(), first)
+                self.assertNotEqual((active / "frontend.pem").read_bytes(), first_cert)
+                self.assertNotEqual((active / "issuer.pem").read_bytes(), (first / "issuer.pem").read_bytes())
+                self.assertEqual(ca.read_bytes(), root)
+                self.assertEqual((credentials / provision.STORE_KEY).read_bytes(), store_key)
+                for name, identity in (("frontend", "radio.local"), ("server-leaf", "localhost")):
+                    subprocess.run([
+                        "openssl", "verify", "-CAfile", ca, "-untrusted", active / "issuer.pem",
+                        "-verify_hostname", identity, active / (name + ".pem"),
+                    ], check=True, capture_output=True)
+                for name in ("operator-leaf", "proxy-leaf"):
+                    subprocess.run([
+                        "openssl", "verify", "-CAfile", ca, "-untrusted", active / "issuer.pem",
+                        "-purpose", "sslclient", active / (name + ".pem"),
+                    ], check=True, capture_output=True)
+
+    def test_standalone_image_excludes_the_optional_asterisk_adapter(self):
+        controller = "cpeter1207/rpt_advanced"
+        rows = self.manifest()["packages"][:2]
+        rows += [dict(rows[0], package=name) for name in (
+            "app-rpt-advanced", "librptadv-control-asterisk-adapter1",
+            "librptadv-control-standalone-adapter1",
+        )]
+        manifest = {"packages": rows, "sources": {controller: {}}}
+        combined = release.combine([(controller, manifest)])
+        self.assertEqual(
+            {row["package"] for row in combined["packages"]},
+            {"rpt-advanced", "rpt-advanced-cli", "librptadv-control-standalone-adapter1"},
+        )
 
     def test_release_dispatch_pins_the_requested_component(self):
         controller = "cpeter1207/rpt_advanced"
