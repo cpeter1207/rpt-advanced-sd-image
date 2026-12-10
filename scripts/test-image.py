@@ -23,6 +23,43 @@ release = importlib.util.module_from_spec(release_spec)
 release_spec.loader.exec_module(release)
 
 
+page_spec = importlib.util.spec_from_file_location("download_page", ROOT / "scripts/download-page.py")
+page = importlib.util.module_from_spec(page_spec)
+page_spec.loader.exec_module(page)
+
+
+class ImagerCatalog(unittest.TestCase):
+    def test_catalog_imports_the_exact_release_image(self):
+        tag = "image-73-2"
+        raw_hash = "1" * 64
+        catalog = page.catalog(tag, "2026-12-10", raw_hash, 2_000_000_000, 460_000_000)
+        images = catalog["os_list"]
+        self.assertEqual(len(images), 1)
+        image = images[0]
+        self.assertEqual(image["url"], f"{page.REPO}/releases/download/{tag}/{page.NAME}")
+        self.assertEqual(image["extract_sha256"], raw_hash)
+        self.assertEqual(image["extract_size"], 2_000_000_000)
+        self.assertEqual(image["image_download_size"], 460_000_000)
+        self.assertEqual(image["init_format"], "cloudinit-rpi")
+        self.assertEqual(image["release_date"], "2026-12-10")
+        devices = catalog["imager"]["devices"]
+        self.assertEqual([d["name"] for d in devices], [f"Raspberry Pi {n}" for n in (5, 4, 3)])
+        self.assertEqual({tag for d in devices for tag in d["tags"]}, set(image["devices"]))
+        html = page.render(tag, f"{'2' * 64}  {page.NAME}\n")
+        self.assertIn("imager.json", html)
+        self.assertIn("--repo", html)
+
+    def test_catalog_rejects_invalid_image_metadata(self):
+        for tag, digest, raw, packed in (
+            ("latest", "a" * 64, 200, 100),
+            ("image-1-1", "not a digest", 200, 100),
+            ("image-1-1", "a" * 64, 0, 100),
+            ("image-1-1", "a" * 64, 200, 0),
+        ):
+            with self.subTest(tag=tag, digest=digest, raw=raw, packed=packed), self.assertRaises(ValueError):
+                page.catalog(tag, "2026-12-10", digest, raw, packed)
+
+
 class ImageInputs(unittest.TestCase):
     def manifest(self, console="rpt-advanced-web-console", architecture="all"):
         rows = []
