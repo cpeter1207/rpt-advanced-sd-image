@@ -237,7 +237,8 @@ def configure_console(host):
         "client_id": "rpt-advanced-console",
         "client_secret": client_secret,
         "redirect_url": origin + "/oauth2/callback",
-        "user_id_claim": "sub",
+        # oauth2-proxy treats user_id_claim as the deprecated email-claim option.
+        "oidc_email_claim": "email",
         # Dex signs the account identity in its ID token. Roles live in the controller,
         # not in optional UserInfo claims; do not fetch them through the stripped-header route.
         "skip_claims_from_profile_url": True,
