@@ -52,6 +52,9 @@ def combine(partials):
         sources[source] = partial["sources"][repository]
         for item in partial["packages"]:
             name = item["package"]
+            # This image runs the standalone controller, not the Asterisk host.
+            if name.startswith("librptadv-control-asterisk-adapter"):
+                continue
             if not (name in COHORT
                     or name.startswith(("lib", "rptadv-")) and not name.endswith(("-dev", "-dbg", "-dbgsym"))):
                 continue

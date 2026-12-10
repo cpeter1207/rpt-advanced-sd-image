@@ -8,7 +8,11 @@ import os
 import pwd
 import re
 import secrets
+import shutil
+import ssl
+import time
 import subprocess
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
@@ -50,44 +54,88 @@ def directory(path, mode):
     path.chmod(mode)
 
 
-def make_certificates(host):
-    if CREDENTIALS.is_dir():
-        return
-    with TemporaryDirectory(dir=CONFIG) as temp:
-        stage = Path(temp) / "credentials"
-        stage.mkdir(mode=0o700)
-        def openssl(*args):
-            run("openssl", *args, cwd=stage, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+def openssl(stage, *args):
+    run("openssl", *args, cwd=stage, stdout=subprocess.DEVNULL)
 
-        openssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
-                "-noenc", "-keyout", "ca.key", "-out", "ca.pem", "-days", "3650",
-                "-subj", "/CN=RPT Advanced Appliance", "-addext",
-                "basicConstraints=critical,CA:TRUE,pathlen:0", "-addext",
-                "keyUsage=critical,keyCertSign,cRLSign")
+
+def switch_generation(stage):
+    with TemporaryDirectory(dir=CREDENTIALS) as temp:
+        link = Path(temp) / "active"
+        link.symlink_to(stage.name)
+        link.replace(CREDENTIALS / "active")
+
+
+def certificates_due(now=None):
+    now = time.time() if now is None else now
+    for name in ("issuer", "frontend", "server-leaf", "proxy-leaf", "operator-leaf"):
+        path = CREDENTIALS / "active" / (name + ".pem")
+        issued = subprocess.check_output(
+            ["openssl", "x509", "-in", path, "-noout", "-startdate"], text=True
+        ).strip()
+        if now >= ssl.cert_time_to_seconds(issued.partition("=")[2]) + 90 * 86400:
+            return True
+    return False
+
+
+def make_certificates(host, *, renew=False):
+    if (CREDENTIALS / "active").is_symlink() and not renew:
+        return
+    if not CREDENTIALS.exists():
+        with TemporaryDirectory(dir=CONFIG) as temp:
+            root = Path(temp) / "credentials"
+            root.mkdir(mode=0o700)
+            openssl(root, "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+                    "-noenc", "-keyout", "root.key", "-out", "ca.pem", "-days", "3650",
+                    "-subj", "/CN=RPT Advanced Root " + host, "-addext",
+                    "basicConstraints=critical,CA:TRUE,pathlen:1", "-addext",
+                    "keyUsage=critical,keyCertSign,cRLSign", "-addext", "subjectKeyIdentifier=hash")
+            (root / "root.key").chmod(0o600)
+            write(root / STORE_KEY, secrets.token_bytes(32))
+            root.rename(CREDENTIALS)
+
+    def issue(stage, name, subject, parent, key, extensions):
+        (stage / "extensions").write_text(extensions, encoding="ascii")
+        openssl(stage, "req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+                "-noenc", "-keyout", name + ".key", "-out", name + ".csr", "-subj", "/CN=" + subject)
+        openssl(stage, "x509", "-req", "-in", name + ".csr", "-CA", parent, "-CAkey", key,
+                "-set_serial", str(secrets.randbits(128) | 1), "-days", "120",
+                "-extfile", "extensions", "-out", name + ".pem")
+        openssl(stage, "x509", "-in", name + ".pem", "-outform", "DER", "-out", name + ".der")
+        (stage / (name + ".csr")).unlink()
+
+    with TemporaryDirectory(dir=CREDENTIALS) as temp:
+        stage = Path(temp) / "generation"
+        stage.mkdir(mode=0o700)
+        issue(stage, "issuer", "RPT Advanced Issuer " + host,
+              CREDENTIALS / "ca.pem", CREDENTIALS / "root.key",
+              "basicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=critical,keyCertSign,cRLSign\n"
+              "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n")
         for name, subject, usage, san in (
             ("frontend", host, "serverAuth", f"DNS:{host}"),
             ("server-leaf", "localhost", "serverAuth", "DNS:localhost,IP:127.0.0.1"),
             ("proxy-leaf", "rpt-advanced-nginx", "clientAuth", ""),
             ("operator-leaf", "rpt-advanced-cli", "clientAuth", ""),
         ):
-            extensions = f"basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage={usage}\n"
+            extensions = ("basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"
+                          f"extendedKeyUsage={usage}\nauthorityKeyIdentifier=keyid\n")
             if san:
                 extensions += f"subjectAltName={san}\n"
-            (stage / "extensions").write_text(extensions, encoding="ascii")
-            openssl("req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
-                    "-noenc", "-keyout", name + ".key", "-out", name + ".csr", "-subj", "/CN=" + subject)
-            openssl("x509", "-req", "-in", name + ".csr", "-CA", "ca.pem", "-CAkey", "ca.key",
-                    "-set_serial", str(secrets.randbits(128) | 1), "-days", "825",
-                    "-extfile", "extensions", "-out", name + ".pem")
-            openssl("x509", "-in", name + ".pem", "-outform", "DER", "-out", name + ".der")
-            (stage / (name + ".csr")).unlink()
-        openssl("x509", "-in", "ca.pem", "-outform", "DER", "-out", "client-ca.der")
-        openssl("pkcs8", "-topk8", "-nocrypt", "-in", "server-leaf.key", "-outform", "DER",
+            issue(stage, name, subject, "issuer.pem", "issuer.key", extensions)
+            if name != "server-leaf":
+                leaf = stage / (name + ".pem")
+                (stage / (name + "-chain.pem")).write_bytes(leaf.read_bytes() + (stage / "issuer.pem").read_bytes())
+        openssl(stage, "x509", "-in", CREDENTIALS / "ca.pem", "-outform", "DER", "-out", "client-ca.der")
+        openssl(stage, "pkcs8", "-topk8", "-nocrypt", "-in", "server-leaf.key", "-outform", "DER",
                 "-out", "server-key.der")
-        for name in ("ca.key", "extensions", "server-leaf.key"):
+        for name in ("extensions", "issuer.key", "server-leaf.key"):
             (stage / name).unlink()
-        (stage / STORE_KEY).write_bytes(secrets.token_bytes(32))
-        stage.rename(CREDENTIALS)
+        for name, purpose in (("frontend", "sslserver"), ("server-leaf", "sslserver"),
+                              ("proxy-leaf", "sslclient"), ("operator-leaf", "sslclient")):
+            openssl(stage, "verify", "-CAfile", CREDENTIALS / "ca.pem", "-untrusted", "issuer.pem",
+                    "-purpose", purpose, name + ".pem")
+        published = CREDENTIALS / ("generation-" + uuid4().hex)
+        stage.rename(published)
+        switch_generation(published)
 
 
 def enroll_store(identity):
@@ -110,6 +158,13 @@ def management_ip():
     return json.loads(route.stdout)[0].get("prefsrc") if route.returncode == 0 else None
 
 
+def link_credential(destination, source):
+    with TemporaryDirectory(dir=destination.parent) as temp:
+        link = Path(temp) / "credential"
+        link.symlink_to(source)
+        link.replace(destination)
+
+
 def configure_controller(identity, host, owner):
     origin = "https://" + host
     document = {
@@ -119,7 +174,7 @@ def configure_controller(identity, host, owner):
         "listen": "127.0.0.1:8443",
         "authorities": ["localhost:8443"],
         "origins": [origin],
-        "server_chain": ["server-leaf"],
+        "server_chain": ["server-leaf", "issuer"],
         "server_key": "server-key",
         "client_issuers": ["client-ca"],
         "clients": [
@@ -136,15 +191,15 @@ def configure_controller(identity, host, owner):
     if address:
         document["webrtc_bind_address"] = address
     directory(CLI, 0o700)
-    for source, dest in (("ca.pem", "server-ca.pem"), ("operator-leaf.pem", "client.pem"),
-                         ("operator-leaf.key", "client.key")):
-        write(CLI / dest, (CREDENTIALS / source).read_bytes())
+    for source, dest in (("ca.pem", "server-ca.pem"), ("active/operator-leaf-chain.pem", "client.pem"),
+                         ("active/operator-leaf.key", "client.key")):
+        link_credential(CLI / dest, CREDENTIALS / source)
 
     dropin = Path("/etc/systemd/system/rpt-advanced.service.d")
     directory(dropin, 0o755)
     imports = [
-        f"LoadCredential=rpt-advanced.tls.{name}:{CREDENTIALS / (name + '.der')}"
-        for name in ("server-leaf", "server-key", "client-ca", "operator-leaf", "proxy-leaf")
+        f"LoadCredential=rpt-advanced.tls.{name}:{CREDENTIALS / 'active' / (name + '.der')}"
+        for name in ("server-leaf", "issuer", "server-key", "client-ca", "operator-leaf", "proxy-leaf")
     ]
     imports.append(f"LoadCredential={STORE_KEY}:{CREDENTIALS / STORE_KEY}")
     imports.extend(f"LoadCredential=rpt-advanced.cli.{name}:{CLI / source}" for name, source in
@@ -157,10 +212,10 @@ def configure_controller(identity, host, owner):
 def configure_console(host):
     origin = "https://" + host
     directory(NGINX, 0o755)
-    for source, dest in (("frontend.pem", "frontend.pem"), ("frontend.key", "frontend.key"),
-                         ("proxy-leaf.pem", "management-client.pem"),
-                         ("proxy-leaf.key", "management-client.key"), ("ca.pem", "management-ca.pem")):
-        write(NGINX / dest, (CREDENTIALS / source).read_bytes())
+    for source, dest in (("active/frontend-chain.pem", "frontend.pem"), ("active/frontend.key", "frontend.key"),
+                         ("active/proxy-leaf-chain.pem", "management-client.pem"),
+                         ("active/proxy-leaf.key", "management-client.key"), ("ca.pem", "management-ca.pem")):
+        link_credential(NGINX / dest, CREDENTIALS / source)
     write(CONFIG / "appliance-ca.pem", (CREDENTIALS / "ca.pem").read_bytes(), 0o644)
     client_secret = secrets.token_urlsafe(32)
     put_json(CONFIG / "dex.json", {
@@ -182,7 +237,11 @@ def configure_console(host):
         "client_id": "rpt-advanced-console",
         "client_secret": client_secret,
         "redirect_url": origin + "/oauth2/callback",
-        "user_id_claim": "sub",
+        # oauth2-proxy treats user_id_claim as the deprecated email-claim option.
+        "oidc_email_claim": "email",
+        # Dex signs the account identity in its ID token. Roles live in the controller,
+        # not in optional UserInfo claims; do not fetch them through the stripped-header route.
+        "skip_claims_from_profile_url": True,
         "insecure_oidc_skip_nonce": False,
         "code_challenge_method": "S256",
         "provider_ca_files": [str(CONFIG / "appliance-ca.pem")],
@@ -197,6 +256,8 @@ def configure_console(host):
         "cookie_httponly": True,
         "cookie_samesite": "lax",
         "skip_provider_button": True,
+        # OAuth2 Proxy defaults to force, overriding Dex skipApprovalScreen.
+        "approval_prompt": "auto",
         "request_logging": False,
         "auth_logging": False,
         "standard_logging": False,
@@ -224,6 +285,11 @@ def main():
         print("Create the first Linux account with Raspberry Pi Imager or at the local console.")
         return
     owner = user.pw_name
+    if Path(user.pw_shell).name in {"nologin", "false"} or subprocess.check_output(
+        ["passwd", "-S", owner], text=True
+    ).split()[1] != "P":
+        print("Choose a Linux user and password in Raspberry Pi Imager before appliance enrollment.")
+        return
     hostname = Path("/etc/hostname").read_text(encoding="ascii").strip().lower()
     if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", owner):
         raise SystemExit("The first Linux username cannot be used for appliance enrolment.")
@@ -249,5 +315,36 @@ def main():
     write(completed, "")
 
 
+def renew_certificates(force=False):
+    os.umask(0o077)
+    active = CREDENTIALS / "active"
+    if not (CONFIG / "image-provisioned").is_file() or not active.is_symlink():
+        return
+    if not force and not certificates_due():
+        return
+    host = json.loads(IDENTITY.read_text(encoding="utf-8"))["host"]
+    previous = active.resolve()
+    make_certificates(host, renew=True)
+    replacement = active.resolve()
+    try:
+        run("nginx", "-t")
+        run("systemctl", "restart", "rpt-advanced.service")
+        run("systemctl", "reload", "nginx.service")
+    except subprocess.CalledProcessError:
+        switch_generation(previous)
+        try:
+            run("systemctl", "restart", "rpt-advanced.service")
+            run("systemctl", "reload", "nginx.service")
+        finally:
+            shutil.rmtree(replacement)
+        raise
+    shutil.rmtree(previous)
+
+
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] in (["renew"], ["renew", "--force"]):
+        renew_certificates(force="--force" in sys.argv[1:])
+    elif len(sys.argv) == 1:
+        main()
+    else:
+        raise SystemExit("Usage: provision.py [renew [--force]]")

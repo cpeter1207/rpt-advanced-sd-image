@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+[Unit]
+Description=Renew RPT Advanced appliance TLS certificates when due
+After=rpt-advanced-image-provision.service rpt-advanced.service nginx.service
+ConditionPathExists=/etc/rpt_advanced/image-provisioned
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/rpt-advanced-image/provision.py renew
+UMask=0077

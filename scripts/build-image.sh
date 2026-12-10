@@ -51,6 +51,10 @@ sudo udevadm settle
 sudo growpart "$loop" 2
 sudo partx -u "$loop"
 sudo udevadm settle
+# The upstream filesystem can require a forced offline check before resizing.
+fsck_status=0
+sudo e2fsck -f -p "${loop}p2" || fsck_status=$?
+(( fsck_status <= 1 ))
 sudo resize2fs "${loop}p2"
 sudo mount "${loop}p2" "$target"
 sudo mount "${loop}p1" "$target/boot/firmware"
@@ -114,7 +118,8 @@ sudo systemctl --root="$target" enable \
     ssh.service avahi-daemon.service nftables.service \
     rpt-advanced-image-provision.service rpt-advanced-image-activate.service \
     rpt-advanced.service rpt-advanced-accounts.service nginx.service \
-    rpt-advanced-dex.service rpt-advanced-oauth.service rpt-advanced-watchdog.timer
+    rpt-advanced-dex.service rpt-advanced-oauth.service rpt-advanced-watchdog.timer \
+    rpt-advanced-image-renew.timer
 
 sudo install -d -m 0755 "$target/usr/local/share/doc/rpt-advanced-image"
 sudo install -m 0644 "$repo/COPYING" "$target/usr/local/share/doc/rpt-advanced-image/COPYING"
@@ -148,10 +153,25 @@ else
     sudo rm -f -- "$target/usr/sbin/policy-rc.d"
 fi
 
-# The published image has no operator or selected site. First boot creates every key.
-[[ -z $(in_image getent passwd 1000 || true) ]]
-sudo test ! -e "$target/etc/rpt_advanced/rpt_advanced.service.json"
-sudo test ! -e "$target/etc/rpt_advanced/accounts.env"
+# Raspberry Pi OS ships a locked placeholder for Imager to rename. Never
+# allow a usable default login or an authorized key in the distributed image.
+first_user=$(in_image getent passwd 1000 || true)
+if [[ -n "$first_user" ]]; then
+    identity=$(cut -d: -f1,3,6,7 <<<"$first_user")
+    if [[ "$identity" != 'pi:1000:/home/pi:/usr/sbin/nologin' ||
+          $(in_image passwd -S pi | cut -d' ' -f2) != L ]] ||
+       sudo test -s "$target/home/pi/.ssh/authorized_keys" ||
+       sudo test -s "$target/home/pi/.ssh/authorized_keys2"; then
+        echo 'Image contains an unexpected or usable UID 1000 account' >&2
+        exit 1
+    fi
+fi
+for generated in rpt_advanced.service.json accounts.env image-credentials appliance-ca.pem image-provisioned; do
+    if sudo test -e "$target/etc/rpt_advanced/$generated"; then
+        printf 'Image unexpectedly contains generated appliance material: %s\n' "$generated" >&2
+        exit 1
+    fi
+done
 sudo rm -f -- "$target/etc/ssh/"ssh_host_* "$target/var/lib/systemd/random-seed"
 sudo truncate -s 0 "$target/etc/machine-id"
 sudo sync

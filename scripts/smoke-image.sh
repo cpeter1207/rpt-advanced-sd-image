@@ -2,6 +2,9 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 set -Eeuo pipefail
 
+stage='prepare disposable guest'
+trap 'status=$?; printf "Smoke test failed during %s (line %s, exit %s).\\n" "$stage" "$LINENO" "$status" >&2' ERR
+
 if [[ $# != 2 || $(uname -m) != aarch64 ]]; then
     echo 'Usage on an ARM64 Linux builder: bash scripts/smoke-image.sh IMAGE LOG_DIR' >&2
     exit 2
@@ -55,6 +58,11 @@ in_vm apt-get install -y --no-install-recommends linux-image-arm64 >>"$logs/smok
 kernel=$(sudo find "$root/boot" -maxdepth 1 -type f -name 'vmlinuz-*-arm64' -print | sort -V | tail -1)
 [[ -n "$kernel" ]]
 initrd=${kernel/vmlinuz-/initrd.img-}
+# The Pi's initramfs defaults target its physical storage, not QEMU's disk.
+printf '%s\n' virtio_pci virtio_blk virtio_net | sudo tee -a "$root/etc/initramfs-tools/modules" >/dev/null
+in_vm update-initramfs -u -k "${kernel##*/vmlinuz-}" >>"$logs/smoke-kernel.log" 2>&1
+in_vm lsinitramfs "/boot/${initrd##*/}" >"$logs/smoke-initramfs.log"
+grep -Eq '/virtio_blk\.ko(\.(xz|zst|gz))?$' "$logs/smoke-initramfs.log"
 test -f "$initrd"
 sudo install -o "$(id -u)" -g "$(id -g)" -m 0600 "$kernel" "$work/vmlinuz"
 sudo install -o "$(id -u)" -g "$(id -g)" -m 0600 "$initrd" "$work/initrd.img"
@@ -62,11 +70,19 @@ sudo install -o "$(id -u)" -g "$(id -g)" -m 0600 "$initrd" "$work/initrd.img"
 ssh-keygen -q -t ed25519 -N '' -f "$work/operator"
 openssl rand -hex 24 >"$work/password"
 password_hash=$(openssl passwd -6 -stdin <"$work/password")
-in_vm useradd --uid 1000 --user-group --create-home --shell /bin/bash --groups sudo rpt-smoke
-printf 'rpt-smoke:%s\n' "$password_hash" | in_vm chpasswd --encrypted
+if in_vm getent passwd pi >/dev/null; then
+    # Give the disposable card a userconf and let Raspberry Pi OS consume it.
+    printf 'rpt-smoke:%s\n' "$password_hash" | sudo tee "$root/boot/firmware/userconf.txt" >/dev/null
+    sudo systemctl --root="$root" enable userconfig.service
+    in_vm install -o pi -g pi -d -m 0700 /home/pi/.ssh
+    sudo install -o 1000 -g 1000 -m 0600 "$work/operator.pub" "$root/home/pi/.ssh/authorized_keys"
+else
+    in_vm useradd --uid 1000 --user-group --create-home --shell /bin/bash --groups sudo rpt-smoke
+    printf 'rpt-smoke:%s\n' "$password_hash" | in_vm chpasswd --encrypted
+    in_vm install -o rpt-smoke -g rpt-smoke -d -m 0700 /home/rpt-smoke/.ssh
+    sudo install -o 1000 -g 1000 -m 0600 "$work/operator.pub" "$root/home/rpt-smoke/.ssh/authorized_keys"
+fi
 unset password_hash
-in_vm install -o rpt-smoke -g rpt-smoke -d -m 0700 /home/rpt-smoke/.ssh
-sudo install -o 1000 -g 1000 -m 0600 "$work/operator.pub" "$root/home/rpt-smoke/.ssh/authorized_keys"
 printf '%s\n' 'rpt-smoke ALL=(ALL) NOPASSWD: ALL' | sudo tee "$root/etc/sudoers.d/99-rpt-image-smoke" >/dev/null
 sudo chmod 0440 "$root/etc/sudoers.d/99-rpt-image-smoke"
 printf '%s\n' rpt-image-smoke | sudo tee "$root/etc/hostname" >/dev/null
@@ -85,15 +101,21 @@ qemu-system-aarch64 -machine virt -cpu cortex-a72 -accel tcg,thread=multi -m 204
     -kernel "$work/vmlinuz" -initrd "$work/initrd.img" \
     -append "root=UUID=$root_uuid console=ttyAMA0 rw rootwait" \
     -netdev 'user,id=net,hostfwd=tcp:127.0.0.1:10022-:22,hostfwd=tcp:127.0.0.1:10080-:80,hostfwd=tcp:127.0.0.1:10443-:443' \
-    -device virtio-net-pci,netdev=net >"$logs/smoke-qemu.log" 2>&1 &
+    -device virtio-net-pci,netdev=net,romfile= >"$logs/smoke-qemu.log" 2>&1 &
 emulator=$!
 
 remote=(ssh -T -i "$work/operator" -p 10022 -o BatchMode=yes -o ConnectTimeout=3
         -o StrictHostKeyChecking=accept-new -o "UserKnownHostsFile=$work/known_hosts"
         rpt-smoke@127.0.0.1)
 
+stage='wait for appliance activation over SSH'
 for _ in {1..72}; do
-    kill -0 "$emulator"
+    if ! kill -0 "$emulator" 2>/dev/null; then
+        echo 'The direct-kernel QEMU guest exited before becoming ready.' >&2
+        cat "$logs/smoke-qemu.log" >&2
+        tail -60 "$logs/smoke-serial.log" >&2
+        exit 1
+    fi
     if "${remote[@]}" 'sudo test -f /var/lib/rpt-advanced/image-activated &&
         systemctl is-active --quiet rpt-advanced-oauth.service' 2>/dev/null; then
         break
@@ -101,6 +123,7 @@ for _ in {1..72}; do
     sleep 5
 done
 
+stage='verify controller, services, timers, and firewall'
 "${remote[@]}" 'set -eu
     sudo test -f /var/lib/rpt-advanced/image-activated
     systemctl is-active --quiet ssh.service &&
@@ -115,32 +138,77 @@ done
     dpkg-query -W rpt-advanced rpt-advanced-cli rpt-advanced-console rpt-advanced-watchdog
     systemctl is-enabled rpt-advanced-watchdog.timer
     systemctl is-active rpt-advanced-watchdog.timer
+    systemctl is-enabled rpt-advanced-image-renew.timer
+    systemctl is-active rpt-advanced-image-renew.timer
     sudo python3 -I /usr/libexec/rpt-advanced-watchdog/watchdog.py --check-only
     sudo rpt-advanced-cli get rpt:health' >"$logs/smoke-services.log"
 
+echo 'PASS: first-boot enrollment, controller service, local API health, and watchdog.'
+stage='read first-boot trust anchor'
 "${remote[@]}" 'cat /etc/rpt_advanced/appliance-ca.pem' >"$work/appliance-ca.pem"
+stage='fetch HTTPS console with first-boot trust anchor'
 domain=rpt-image-smoke.local
 curl --fail --silent --show-error --retry 5 --retry-connrefused --cacert "$work/appliance-ca.pem" \
     --connect-to "$domain:443:127.0.0.1:10443" "https://$domain/" >"$work/browser.html"
+stage='compare served and packaged console HTML'
 "${remote[@]}" 'cat /usr/share/rpt-advanced-console/www/index.html' >"$work/packaged.html"
 cmp -- "$work/packaged.html" "$work/browser.html"
-bundle=$(sed -nE 's|.*src="(/assets/[A-Za-z0-9._-]+\.js)".*|\1|p' "$work/browser.html" | sed -n '1p')
+stage='locate console JavaScript asset'
+bundle=$(sed -nE 's|.*src="(\.)?(/assets/[A-Za-z0-9._-]+\.js)".*|\2|p' "$work/browser.html" | sed -n '1p')
 [[ "$bundle" =~ ^/assets/[A-Za-z0-9._-]+\.js$ ]]
+stage='fetch and compare console JavaScript asset'
 curl --fail --silent --show-error --cacert "$work/appliance-ca.pem" \
     --connect-to "$domain:443:127.0.0.1:10443" "https://$domain$bundle" >"$work/browser.js"
 "${remote[@]}" "cat /usr/share/rpt-advanced-console/www$bundle" >"$work/packaged.js"
 cmp -- "$work/packaged.js" "$work/browser.js"
 sha256sum "$work/browser.js" | awk -v asset="$bundle" '{print $1, asset}' >"$logs/console-bundle.sha256"
+stage='verify HTTP redirects to HTTPS'
 curl --fail --silent --show-error --head --connect-to "$domain:80:127.0.0.1:10080" \
     "http://$domain/" | grep -qi "^location: https://$domain/"
+stage='verify signed-out API rejects unauthenticated access'
 api_status=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
     --cacert "$work/appliance-ca.pem" --connect-to "$domain:443:127.0.0.1:10443" \
     "https://$domain/api/v1/")
 [[ "$api_status" == 401 ]]
 
-# Use only the disposable VM password and never write it to the logs.
-"${remote[@]}" "install -m 0600 /dev/stdin /home/rpt-smoke/smoke-password" <"$work/password"
-"${remote[@]}" "python3 -I - $domain /home/rpt-smoke/smoke-password" <"$repo/scripts/smoke-login.py"
-printf '%s\n' 'PASS: ARM64 guest boot, SSH, HTTP redirect, HTTPS console, PAM sign-in, HAL authentication, firewall and watchdog timer.' \
+stage='verify browser PAM login and authenticated API'
+browser_sign_in() {
+    "${remote[@]}" "install -m 0600 /dev/stdin /home/rpt-smoke/smoke-password" <"$work/password" || return
+    "${remote[@]}" "python3 -I - $domain /home/rpt-smoke/smoke-password" <"$repo/scripts/smoke-login.py"
+}
+browser_sign_in
+
+stage='verify scheduled and forced certificate renewal'
+# Exercise renewal on the disposable guest, trusting the original root.
+"${remote[@]}" 'sudo sh -se' <<'SH'
+cd /etc/rpt_advanced/image-credentials
+old=$(readlink active)
+store_before=$(sha256sum rpt-advanced.aead.image-key-1)
+systemctl start rpt-advanced-image-renew.service
+test "$(readlink active)" = "$old"
+python3 -I /usr/local/libexec/rpt-advanced-image/provision.py renew --force
+test "$(readlink active)" != "$old"
+test "$(sha256sum rpt-advanced.aead.image-key-1)" = "$store_before"
+test ! -e "$old"
+# Type=simple may return from restart before the controller opens the REST listener.
+for attempt in $(seq 1 30); do
+    if rpt-advanced-cli get rpt:health > /dev/null 2>&1; then
+        echo 'PASS: renewed CLI certificate reached the controller.'
+        exit 0
+    fi
+    sleep 1
+done
+systemctl show rpt-advanced.service -p ActiveState -p SubState -p Result >&2
+rpt-advanced-cli get rpt:health
+SH
+stage='verify original trust and browser login after renewal'
+"${remote[@]}" 'cat /etc/rpt_advanced/appliance-ca.pem' >"$work/renewed-ca.pem"
+cmp -- "$work/appliance-ca.pem" "$work/renewed-ca.pem"
+curl --fail --silent --show-error --cacert "$work/appliance-ca.pem" \
+    --connect-to "$domain:443:127.0.0.1:10443" "https://$domain/" >"$work/renewed.html"
+cmp -- "$work/packaged.html" "$work/renewed.html"
+echo 'PASS: forced renewal, unchanged trust anchor, and HTTPS console after renewal.'
+browser_sign_in
+printf '%s\n' 'PASS: ARM64 guest boot, SSH, HTTP redirect, HTTPS console, PAM sign-in, HAL authentication, firewall, watchdog, and certificate renewal.' \
     | tee "$logs/smoke-result.txt"
 cat "$logs/console-bundle.sha256" >>"$logs/smoke-result.txt"
