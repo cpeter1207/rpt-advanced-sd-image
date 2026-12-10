@@ -175,7 +175,9 @@ stage='verify browser PAM login and authenticated API'
 # Enable diagnostics only in the disposable guest; report classified errors, never raw logs.
 "${remote[@]}" 'sudo sh -se' <<'SH'
 grep -qx 'standard_logging = false' /etc/rpt_advanced/oauth2-proxy.cfg
-sed -i 's/^standard_logging = false$/standard_logging = true/' /etc/rpt_advanced/oauth2-proxy.cfg
+grep -qx 'auth_logging = false' /etc/rpt_advanced/oauth2-proxy.cfg
+sed -i -e 's/^standard_logging = false$/standard_logging = true/' \
+    -e 's/^auth_logging = false$/auth_logging = true/' /etc/rpt_advanced/oauth2-proxy.cfg
 systemctl restart rpt-advanced-oauth.service
 for attempt in $(seq 1 25); do
     if curl -fsS http://127.0.0.1:4180/ping > /dev/null 2>&1; then exit 0; fi
@@ -197,6 +199,15 @@ journalctl -u rpt-advanced-oauth.service --since '2 minutes ago' --no-pager -o c
       s = tolower($0)
       if (s ~ /error redeeming code/) print "OAuth: code redemption failed"
       if (s ~ /error creating session/) print "OAuth: session enrichment failed"
+      if (s ~ /invalid authentication.*unauthorized/) print "OAuth: configured account allowlist declined the session"
+      if (s ~ /session validation failed/) print "OAuth: validation declined the supplied session"
+      if (s ~ /nonce verification failed|nonce claim does not match/) print "OAuth: signed token nonce did not match"
+      if (s ~ /invalid audience|audience does not match/) print "OAuth: token audience check rejected the session"
+      if (s ~ /unable to obtain csrf cookie/) print "OAuth: browser did not return its CSRF cookie"
+      if (s ~ /csrf token mismatch/) print "OAuth: session state and browser cookie did not match"
+      if (s ~ /not verified|isn.t verified/) print "OAuth: provider email was not verified"
+      if (s ~ /authenticated via oauth2/) print "OAuth: authenticated and authorized"
+      if (s ~ /profile url|userinfo|claim extractor/) print "OAuth: optional claim extraction problem"
       if (s ~ /token exchange failed/) print "OAuth: provider token exchange failed"
       if (s ~ /cannot fetch token/) print "OAuth: provider returned an unsuccessful token response"
       if (s ~ /400 bad request|invalid_request/) print "OAuth: provider considered the token request invalid"

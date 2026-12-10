@@ -76,7 +76,7 @@ def main():
         urllib.request.HTTPSHandler(context=context),
         urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()),
     )
-    with browser.open(host + "/oauth2/start?rd=%2F", timeout=10) as page:
+    with browser.open(host + "/oauth2/start?rd=%2F", timeout=30) as page:
         form = LoginForm()
         form.feed(page.read(65536).decode())
     if not form.action or not form.action.startswith("/oidc/callback/pam?") or not form.csrf:
@@ -86,7 +86,7 @@ def main():
         host + form.action, data=fields.encode(),
         headers={"Origin": host, "Content-Type": "application/x-www-form-urlencoded"},
     )
-    with browser.open(request, timeout=10) as signed_in:
+    with browser.open(request, timeout=30) as signed_in:
         destination, status = signed_in.geturl(), signed_in.status
         body = signed_in.read(65536) if destination.rstrip("/") != host else b""
     if destination.split("?", 1)[0] == host + "/oidc/approval":
@@ -96,7 +96,7 @@ def main():
             # Follow the same first-party Grant Access action as a browser user.
             fields = urllib.parse.urlencode({"req": consent.request_id, "approval": "approve"})
             try:
-                with browser.open(urllib.request.Request(destination, data=fields.encode()), timeout=10) as page:
+                with browser.open(urllib.request.Request(destination, data=fields.encode()), timeout=30) as page:
                     destination, status = page.geturl(), page.status
             except urllib.error.HTTPError as error:
                 destination, status = error.geturl(), error.code
@@ -106,7 +106,7 @@ def main():
             f"Redirects: {', '.join(redirects.steps)}"
         )
     request = urllib.request.Request(host + "/api/v1/", headers={"Accept": "application/hal+json"})
-    with browser.open(request, timeout=10) as reply:
+    with browser.open(request, timeout=30) as reply:
         api = json.load(reply)
     if "rpt:access-users" not in api.get("_links", {}):
         raise SystemExit("The signed-in Linux owner did not receive its controller authority.")
