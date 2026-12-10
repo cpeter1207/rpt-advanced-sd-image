@@ -238,6 +238,9 @@ def configure_console(host):
         "client_secret": client_secret,
         "redirect_url": origin + "/oauth2/callback",
         "user_id_claim": "sub",
+        # Dex signs the account identity in its ID token. Roles live in the controller,
+        # not in optional UserInfo claims; do not fetch them through the stripped-header route.
+        "skip_claims_from_profile_url": True,
         "insecure_oidc_skip_nonce": False,
         "code_challenge_method": "S256",
         "provider_ca_files": [str(CONFIG / "appliance-ca.pem")],
