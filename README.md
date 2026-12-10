@@ -53,7 +53,15 @@ Producers dispatch `rpt-advanced-component-released` after publishing `release-m
 
 The QEMU test boots a disposable copy with a generic AArch64 kernel. It verifies key-based SSH, the actual controller and browser sign-in services, the firewall, HTTPS bundle bytes, unauthenticated API rejection, a PAM-authenticated HAL request, and the active watchdog timer. The distributed Pi image retains its original Pi firmware and contains none of the VM's test credentials or generic kernel. Raspberry Pi firmware and radio hardware still require a physical device for acceptance testing.
 
-The verified compressed image and checksum stay in GitHub Releases. GitHub Pages serves a small download index linking to those assets.
+The verified compressed image, checksum, and release-specific Imager catalog stay in GitHub Releases. GitHub Pages serves the download index and a stable copy of the catalog for the newest published image.
+
+To use Raspberry Pi Imager without downloading an image or generating a catalog, open it with:
+
+```sh
+rpi-imager --repo https://cpeter1207.github.io/rpt-advanced-sd-image/imager.json
+```
+
+On Windows, add the same `--repo` argument to your Raspberry Pi Imager shortcut. Select Raspberry Pi 5, 4, or 3, then **RPT Advanced (64-bit)**. Imager downloads the selected image and verifies its extracted SHA-256 during writing.
 
 ## License and corresponding source
 

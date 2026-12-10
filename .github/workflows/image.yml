@@ -114,6 +114,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
       - name: Compress and checksum the verified image
+        id: compress
         if: steps.cohort.outputs.skip != 'true'
         shell: bash
         run: |
@@ -122,7 +123,11 @@ jobs:
           install -m 0644 inputs/upstream.json .output/result/upstream.json
           install -m 0644 .output/smoke/smoke-result.txt .output/result/verification.txt
           cd .output/result
-          xz --threads=2 -6 rpt-advanced-pi-arm64.img
+          image=rpt-advanced-pi-arm64.img
+          echo "raw_size=$(stat --format=%s "$image")" >>"$GITHUB_OUTPUT"
+          raw_sha256=$(sha256sum "$image" | cut -d' ' -f1)
+          echo "raw_sha256=$raw_sha256" >>"$GITHUB_OUTPUT"
+          xz --threads=2 -6 "$image"
           test "$(stat --format=%s rpt-advanced-pi-arm64.img.xz)" -lt 2147483648
           sha256sum rpt-advanced-pi-arm64.img.xz packages.json cohort.json upstream.json \
             debian-package-inventory.tsv verification.txt >SHA256SUMS
@@ -138,10 +143,17 @@ jobs:
         if: steps.cohort.outputs.skip != 'true' && env.PUBLISH == 'true'
         id: release
         shell: bash
+        env:
+          RAW_SIZE: ${{ steps.compress.outputs.raw_size }}
+          RAW_SHA256: ${{ steps.compress.outputs.raw_sha256 }}
         run: |
           set -euo pipefail
           [[ "$GITHUB_REPOSITORY" == cpeter1207/rpt-advanced-sd-image && "$GITHUB_REF" == refs/heads/main ]]
           tag="image-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT"
+          result=.output/result
+          python3 scripts/download-page.py --imager "$tag" "$(date -u +%F)" "$RAW_SHA256" \
+            "$RAW_SIZE" "$(stat --format=%s "$result/rpt-advanced-pi-arm64.img.xz")" "$result/imager.json"
+          (cd "$result" && sha256sum imager.json >>SHA256SUMS)
           gh release create "$tag" --target "$GITHUB_SHA" --latest=false \
             --title "RPT Advanced Raspberry Pi image $GITHUB_RUN_NUMBER" \
             --notes "Includes the exact versions in packages.json and cohort.json. See the download page and repository source instructions." \
@@ -175,7 +187,8 @@ jobs:
           set -euo pipefail
           mkdir -p .output/pages
           tag=$(gh release list --exclude-drafts --limit 100 --json tagName --jq '[.[].tagName | select(test("^image-[0-9]+-[0-9]+$"))] | sort_by(split("-")[1:] | map(tonumber)) | last')
-          gh release download "$tag" --pattern SHA256SUMS --output .output/pages/SHA256SUMS
+          gh release download "$tag" --pattern SHA256SUMS --pattern imager.json --dir .output/pages
+          (cd .output/pages && sha256sum --check --ignore-missing --strict SHA256SUMS)
           python3 scripts/download-page.py "$tag" .output/pages/SHA256SUMS .output/pages/index.html
       - uses: actions/upload-pages-artifact@v3
         with:

@@ -2,22 +2,55 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Write the public index for the tested image's immutable release assets."""
 
+import json
 import re
 import sys
+from datetime import date
 from pathlib import Path
 
 REPO = "https://github.com/cpeter1207/rpt-advanced-sd-image"
 NAME = "rpt-advanced-pi-arm64.img.xz"
+CATALOG_URL = "https://cpeter1207.github.io/rpt-advanced-sd-image/imager.json"
+
+
+def release_assets(tag):
+    if not re.fullmatch(r"image-[1-9][0-9]*-[1-9][0-9]*", tag):
+        raise ValueError("expected an image release tag")
+    return f"{REPO}/releases/download/{tag}"
+
+
+def catalog(tag, released, raw_hash, raw_size, packed_size):
+    assets = release_assets(tag)
+    if not re.fullmatch(r"[a-f0-9]{64}", raw_hash) or min(raw_size, packed_size) <= 0:
+        raise ValueError("invalid extracted image hash or image size")
+    models = (5, 4, 3)
+    devices = [
+        {"name": f"Raspberry Pi {model}", "tags": [f"pi{model}-64bit"],
+         "matching_type": "exclusive"}
+        for model in models
+    ]
+    return {
+        "imager": {"devices": devices},
+        "os_list": [{
+            "name": "RPT Advanced (64-bit)",
+            "description": f"Raspberry Pi OS Lite with the RPT Advanced radio controller ({tag}).",
+            "url": f"{assets}/{NAME}",
+            "extract_size": raw_size,
+            "extract_sha256": raw_hash,
+            "image_download_size": packed_size,
+            "release_date": date.fromisoformat(released).isoformat(),
+            "init_format": "cloudinit-rpi",
+            "devices": [device["tags"][0] for device in devices],
+        }],
+    }
 
 
 def render(tag, checksums):
-    if not re.fullmatch(r"image-[1-9][0-9]*-[1-9][0-9]*", tag):
-        raise ValueError("expected an image release tag")
+    assets = release_assets(tag)
     matches = re.findall(rf"^([a-f0-9]{{64}})  {re.escape(NAME)}$", checksums, flags=re.M)
     if len(matches) != 1:
         raise ValueError("the release needs one exact image SHA-256")
     digest = matches[0]
-    assets = f"{REPO}/releases/download/{tag}"
     return f"""<!doctype html>
 <html lang="en">
 <meta charset="utf-8">
@@ -31,6 +64,13 @@ a {{ color: #003c7a; }}
 <main>
 <h1>RPT Advanced Raspberry Pi image</h1>
 <p>Raspberry Pi OS Lite 64-bit with the standalone radio controller, web console, and SA818 utility.</p>
+<h2>Open directly in Raspberry Pi Imager</h2>
+<p>Close Imager if it is running, then launch it with the catalog URL:</p>
+<p><code>rpi-imager --repo {CATALOG_URL}</code></p>
+<p>On Windows, put <code>--repo {CATALOG_URL}</code> after the quoted path to <code>rpi-imager.exe</code> in your Imager shortcut. The same URL always lists the latest published image.</p>
+<p>Choose your Pi model, then <strong>RPT Advanced (64-bit)</strong>. Imager downloads and verifies the image when you write the card.</p>
+<p><a href="imager.json">Raspberry Pi Imager catalog</a></p>
+<h2>Manual download</h2>
 <p><a href="{assets}/{NAME}">Download the ARM64 SD card image</a></p>
 <p>Release <code>{tag}</code>. SHA-256 <code>{digest}</code></p>
 <ol>
@@ -51,6 +91,10 @@ a {{ color: #003c7a; }}
 
 
 if __name__ == "__main__":
-    Path(sys.argv[3]).write_text(
-        render(sys.argv[1], Path(sys.argv[2]).read_text(encoding="ascii")), encoding="utf-8"
-    )
+    if sys.argv[1] == "--imager":
+        tag, released, raw_hash, raw_size, packed_size, output = sys.argv[2:]
+        data = catalog(tag, released, raw_hash, int(raw_size), int(packed_size))
+        Path(output).write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    else:
+        tag, checksum_file, output = sys.argv[1:]
+        Path(output).write_text(render(tag, Path(checksum_file).read_text(encoding="ascii")), encoding="utf-8")
