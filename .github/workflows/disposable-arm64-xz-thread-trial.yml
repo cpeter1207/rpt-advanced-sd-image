@@ -1,0 +1,50 @@
+name: Disposable ARM64 xz thread benchmark
+
+on:
+  pull_request:
+    types: [opened, synchronize]
+
+permissions: {}
+
+jobs:
+  compare:
+    if: github.event.pull_request.draft == true && github.event.pull_request.head.repo.full_name == 'cpeter1207/rpt-advanced-sd-image' && github.head_ref == 'codex/arm64-xz-thread-trial-20261211'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 35
+    steps:
+      - name: Verify fixed released image and runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          nproc
+          xz --version
+          grep '^MemTotal:' /proc/meminfo
+          df -h .
+          curl --fail --show-error --silent --location --retry 3 \
+            https://github.com/cpeter1207/rpt-advanced-sd-image/releases/download/image-4-1/rpt-advanced-pi-arm64.img.xz \
+            --output input.img.xz
+          echo '99c8072933ed60629f2504ef7a7a928d261b854a0fd12cee63dc8a28877e4106  input.img.xz' | sha256sum --check
+          xz --decompress --keep input.img.xz
+          echo '7be9b56252cea253d75ab1b962121495750d9298366c6047a1aa92a3db7011ce  input.img' | sha256sum --check
+          rm input.img.xz
+          printf 'raw_size=%s\n' "$(stat --format=%s input.img)"
+      - name: Compare two and four threads with unchanged xz preset
+        shell: bash
+        run: |
+          set -euo pipefail
+          raw_sha=7be9b56252cea253d75ab1b962121495750d9298366c6047a1aa92a3db7011ce
+          for threads in 2 4; do
+            echo "threads=$threads"
+            /usr/bin/time -f 'elapsed_seconds=%e user_seconds=%U sys_seconds=%S peak_rss_kib=%M' \
+              xz --threads="$threads" -6 --stdout input.img > packed.img.xz
+            test "$(stat --format=%s packed.img.xz)" -lt 2147483648
+            stat --format='packed_size=%s' packed.img.xz
+            sha256sum packed.img.xz | tee "$threads.sha256"
+            actual_raw="$(xz --decompress --stdout packed.img.xz | sha256sum)"
+            test "${actual_raw%% *}" = "$raw_sha"
+            rm packed.img.xz
+          done
+          cmp 2.sha256 4.sha256
+          rm input.img
+          echo 'Two and four threads produced byte-for-byte identical archives, and both decoded to the pinned raw image.'
