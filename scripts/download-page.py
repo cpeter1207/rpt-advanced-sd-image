@@ -11,6 +11,15 @@ from pathlib import Path
 REPO = "https://github.com/cpeter1207/rpt-advanced-sd-image"
 NAME = "rpt-advanced-pi-arm64.img.xz"
 CATALOG_URL = "https://cpeter1207.github.io/rpt-advanced-sd-image/imager.json"
+MODELS = {
+    "pi5-64bit": ("5", "500", "500+", "Compute Module 5"),
+    "pi4-64bit": ("4", "400", "Compute Module 4", "Compute Module 4S"),
+    "pi3-64bit": (
+        "3", "3 Model A+", "3 Model B", "3 Model B+", "Zero 2 W",
+        "Compute Module Zero", "Compute Module 3", "Compute Module 3+",
+    ),
+    "pi2-64bit": ("2 Model B (rev 1.2 or 1.3 only)",),
+}
 
 
 def release_assets(tag):
@@ -23,10 +32,10 @@ def catalog(tag, released, raw_hash, raw_size, packed_size):
     assets = release_assets(tag)
     if not re.fullmatch(r"[a-f0-9]{64}", raw_hash) or min(raw_size, packed_size) <= 0:
         raise ValueError("invalid extracted image hash or image size")
-    models = (5, 4, 3)
     devices = [
-        {"name": f"Raspberry Pi {model}", "tags": [f"pi{model}-64bit"],
+        {"name": f"Raspberry Pi {model}", "tags": [device_tag],
          "matching_type": "exclusive"}
+        for device_tag, models in MODELS.items()
         for model in models
     ]
     return {
@@ -40,7 +49,7 @@ def catalog(tag, released, raw_hash, raw_size, packed_size):
             "image_download_size": packed_size,
             "release_date": date.fromisoformat(released).isoformat(),
             "init_format": "cloudinit-rpi",
-            "devices": [device["tags"][0] for device in devices],
+            "devices": list(MODELS),
         }],
     }
 
@@ -69,6 +78,7 @@ a {{ color: #003c7a; }}
 <p><code>rpi-imager --repo {CATALOG_URL}</code></p>
 <p>On Windows, put <code>--repo {CATALOG_URL}</code> after the quoted path to <code>rpi-imager.exe</code> in your Imager shortcut. The same URL always lists the latest published image.</p>
 <p>Choose your Pi model, then <strong>RPT Advanced (64-bit)</strong>. Imager downloads and verifies the image when you write the card.</p>
+<p>This is a 64-bit image. For Pi 2 Model B, choose it only if the board is revision 1.2 or 1.3. The original Pi, Pi Zero or Zero W, and Pi 2 revision 1.1 cannot boot it.</p>
 <p><a href="imager.json">Raspberry Pi Imager catalog</a></p>
 <h2>Manual download</h2>
 <p><a href="{assets}/{NAME}">Download the ARM64 SD card image</a></p>
