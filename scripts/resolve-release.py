@@ -3,17 +3,25 @@
 """Resolve public component manifests and preserve the exact triggering release."""
 
 import argparse
+import gzip
 import json
 import os
 import re
+import subprocess
 import urllib.parse
 import urllib.request
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from inputs import COHORT, read_json, require, sha_ok, validate_release_manifest, fetch_verified
+from inputs import (
+    COHORT, DEFAULTS_PACKAGE, DEFAULTS_REPOSITORY, DEFAULTS_TAG, fetch_verified,
+    read_json, require, sha_ok, validate_release_manifest,
+)
 
 ASSET = "release-manifest.json"
+APT_SITE = "https://cpeter1207.github.io/USBRadioPlus"
+APT_SIGNER = "A0D5A79E0F5C45E9E63679950951502BAC795E55"
+APT_ARM_INDEX = "main/binary-arm64/Packages.gz"
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -26,12 +34,65 @@ def api(path):
         return json.load(response)
 
 
+def download_archive_file(url, target):
+    subprocess.run([
+        "curl", "--fail", "--silent", "--show-error", "--location",
+        "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2",
+        "--output", target, "--", url,
+    ], check=True)
+
+
+def verify_signed_defaults(package):
+    # Use the USBRadioPlus archive's existing pinned signing identity. The
+    # GitHub release manifest alone cannot tell whether APT publication caught up.
+    suite = f"{APT_SITE}/dists/trixie"
+    with TemporaryDirectory() as directory:
+        work = Path(directory)
+        keyring, signed, release = (work / name for name in ("archive.gpg", "InRelease", "Release"))
+        download_archive_file(f"{APT_SITE}/usbradioplus-archive-keyring.gpg", keyring)
+        download_archive_file(f"{suite}/InRelease", signed)
+        signature = subprocess.run([
+            "gpg", "--batch", "--no-options", "--homedir", work, "--no-default-keyring",
+            "--keyring", keyring, "--trust-model", "always", "--status-fd", "1",
+            "--output", release, "--decrypt", signed,
+        ], capture_output=True, text=True, errors="replace")
+        statuses = [line.split() for line in signature.stdout.splitlines() if line.startswith("[GNUPG:] ")]
+        require(
+            signature.returncode == 0
+            and not any(line[1] in {"BADSIG", "ERRSIG", "EXPSIG", "EXPKEYSIG", "REVKEYSIG"} for line in statuses)
+            and any(line[1] == "VALIDSIG" and APT_SIGNER in (line[2], line[-1]) for line in statuses),
+            "signed ARM64 APT Release does not verify with the trusted archive key",
+        )
+        section = re.search(r"^SHA256:\n((?:[ \t][^\n]*\n)+)", release.read_text(), flags=re.M)
+        require(section is not None, "signed APT Release is missing its SHA-256 entries")
+        hashes = [row[0] for entry in section[1].splitlines()
+                  if len(row := entry.split()) == 3 and row[2] == APT_ARM_INDEX]
+        require(len(hashes) == 1 and sha_ok(hashes[0]), "signed APT Release has no exact ARM64 Packages hash")
+        index = work / "Packages.gz"
+        fetch_verified(f"{suite}/{APT_ARM_INDEX}", hashes[0], index)
+        matches = []
+        with gzip.open(index, "rt", encoding="utf-8") as packages:
+            for stanza in packages.read().split("\n\n"):
+                fields = dict(line.split(": ", 1) for line in stanza.splitlines()
+                              if not line.startswith((" ", "\t")) and ": " in line)
+                if fields.get("Package") == DEFAULTS_PACKAGE and fields.get("Version") == package["version"]:
+                    matches.append(fields)
+        name = f"{DEFAULTS_PACKAGE} {package['version']}"
+        require(matches, f"{name} is not yet in signed ARM64 APT; wait for publication")
+        require(len(matches) == 1 and matches[0].get("Architecture") == "all"
+                and matches[0].get("SHA256") == package["sha256"],
+                f"{name} differs from signed ARM64 APT")
+        return hashes[0]
+
+
 def manifest_asset(release):
     return next((asset for asset in release["assets"] if asset["name"] == ASSET), None)
 
 
 def select_release(repository, tag):
     if tag:
+        require(repository != DEFAULTS_REPOSITORY or re.fullmatch(DEFAULTS_TAG, tag),
+                f"{DEFAULTS_PACKAGE} must use a v1 release")
         release = api(f"/repos/{repository}/releases/tags/{urllib.parse.quote(tag, safe='')}")
         require(not release["draft"], f"the requested release is a draft: {repository}")
         return release
@@ -39,8 +100,11 @@ def select_release(repository, tag):
     published = [
         release for release in releases
         if not release["draft"] and release["published_at"] and manifest_asset(release)
+        and (repository != DEFAULTS_REPOSITORY or re.fullmatch(DEFAULTS_TAG, release["tag_name"]))
     ]
     require(published, f"no public release with {ASSET} in {repository}")
+    if repository == DEFAULTS_REPOSITORY:
+        return max(published, key=lambda release: tuple(map(int, release["tag_name"][1:].split("."))))
     return max(published, key=lambda release: release["published_at"])
 
 
@@ -55,7 +119,7 @@ def combine(partials):
             # This image runs the standalone controller, not the Asterisk host.
             if name.startswith("librptadv-control-asterisk-adapter"):
                 continue
-            if not (name in COHORT
+            if not (name in COHORT or name == DEFAULTS_PACKAGE
                     or name.startswith(("lib", "rptadv-")) and not name.endswith(("-dev", "-dbg", "-dbgsym"))):
                 continue
             require(name not in packages, f"{name} is published by multiple configured components")
@@ -97,7 +161,12 @@ def resolve(repositories, requested):
             partials.append((repository, partial))
             cohort[repository] = {"tag": tag, "manifest_sha256": claimed,
                                   "published_at": release["published_at"]}
-    return combine(partials), cohort
+    manifest = combine(partials)
+    if DEFAULTS_REPOSITORY in repositories:
+        defaults = next((item for item in manifest["packages"] if item["package"] == DEFAULTS_PACKAGE), None)
+        require(defaults is not None, f"missing required all package: {DEFAULTS_PACKAGE}")
+        cohort[DEFAULTS_REPOSITORY]["signed_apt_index_sha256"] = verify_signed_defaults(defaults)
+    return manifest, cohort
 
 
 def main():
