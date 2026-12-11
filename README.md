@@ -61,7 +61,7 @@ To use Raspberry Pi Imager without downloading an image or generating a catalog,
 rpi-imager --repo https://cpeter1207.github.io/rpt-advanced-sd-image/imager.json
 ```
 
-On Windows, add the same `--repo` argument to your Raspberry Pi Imager shortcut. Select Raspberry Pi 5, 4, or 3, then **RPT Advanced (64-bit)**. Imager downloads the selected image and verifies its extracted SHA-256 during writing.
+On Windows, add the same `--repo` argument to your Raspberry Pi Imager shortcut. Select your 64-bit model, then **RPT Advanced (64-bit)**. The catalog includes Pi 2 Model B revisions 1.2 and 1.3, Pi 3/4/5, Pi 400/500/500+, Zero 2 W, and Compute Modules Zero/3/3+/4/4S/5. Pi 2 revision 1.1, the original Pi, and Zero/Zero W are 32-bit and cannot boot this image. Imager downloads the selected image and verifies its extracted SHA-256 during writing.
 
 ## License and corresponding source
 

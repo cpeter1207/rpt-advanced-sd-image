@@ -43,7 +43,27 @@ class ImagerCatalog(unittest.TestCase):
         self.assertEqual(image["init_format"], "cloudinit-rpi")
         self.assertEqual(image["release_date"], "2026-12-10")
         devices = catalog["imager"]["devices"]
-        self.assertEqual([d["name"] for d in devices], [f"Raspberry Pi {n}" for n in (5, 4, 3)])
+        self.assertEqual({d["name"]: d["tags"] for d in devices}, {
+            "Raspberry Pi 5": ["pi5-64bit"],
+            "Raspberry Pi 500": ["pi5-64bit"],
+            "Raspberry Pi 500+": ["pi5-64bit"],
+            "Raspberry Pi Compute Module 5": ["pi5-64bit"],
+            "Raspberry Pi 4": ["pi4-64bit"],
+            "Raspberry Pi 400": ["pi4-64bit"],
+            "Raspberry Pi Compute Module 4": ["pi4-64bit"],
+            "Raspberry Pi Compute Module 4S": ["pi4-64bit"],
+            "Raspberry Pi 3": ["pi3-64bit"],
+            "Raspberry Pi 3 Model A+": ["pi3-64bit"],
+            "Raspberry Pi 3 Model B": ["pi3-64bit"],
+            "Raspberry Pi 3 Model B+": ["pi3-64bit"],
+            "Raspberry Pi Zero 2 W": ["pi3-64bit"],
+            "Raspberry Pi Compute Module Zero": ["pi3-64bit"],
+            "Raspberry Pi Compute Module 3": ["pi3-64bit"],
+            "Raspberry Pi Compute Module 3+": ["pi3-64bit"],
+            "Raspberry Pi 2 Model B (rev 1.2 or 1.3 only)": ["pi2-64bit"],
+        })
+        self.assertEqual(len(devices), 17)
+        self.assertEqual(image["devices"], ["pi5-64bit", "pi4-64bit", "pi3-64bit", "pi2-64bit"])
         self.assertEqual({tag for d in devices for tag in d["tags"]}, set(image["devices"]))
         html = page.render(tag, f"{'2' * 64}  {page.NAME}\n")
         self.assertIn("imager.json", html)
