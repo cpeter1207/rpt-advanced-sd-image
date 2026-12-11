@@ -136,6 +136,9 @@ stage='verify controller, services, timers, and firewall'
     sudo nft list chain inet rpt_advanced_image input
     sudo nft list chain inet rpt_advanced_oidc require_console_proxy
     dpkg-query -W rpt-advanced rpt-advanced-cli rpt-advanced-console rpt-advanced-watchdog
+    if dpkg-query -W -f="${db:Status-Status}" rpt-advanced-defaults 2>/dev/null | grep -Fxq installed; then
+        dpkg-query -S /usr/share/rpt-advanced/factory-defaults-v1.json | grep -q "^rpt-advanced-defaults:"
+    fi
     systemctl is-enabled rpt-advanced-watchdog.timer
     systemctl is-active rpt-advanced-watchdog.timer
     systemctl is-enabled rpt-advanced-image-renew.timer

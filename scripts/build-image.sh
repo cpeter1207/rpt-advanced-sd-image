@@ -127,21 +127,7 @@ sudo install -m 0644 "$repo/notices/"*.txt "$target/usr/local/share/doc/rpt-adva
 sudo install -m 0644 "$manifest" "$target/usr/local/share/doc/rpt-advanced-image/packages.json"
 sudo install -m 0644 "$repo/inputs/upstream.json" "$target/usr/local/share/doc/rpt-advanced-image/upstream.json"
 in_image dpkg-query -W -f='${binary:Package}\t${Version}\t${source:Package}\t${source:Version}\n' >"$build/debian-package-inventory.tsv"
-python3 - "$manifest" "$build/debian-package-inventory.tsv" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-manifest = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-installed = {}
-for row in Path(sys.argv[2]).read_text(encoding="utf-8").splitlines():
-    name, version, *_ = row.split("\t")
-    installed[name.partition(":")[0]] = version
-for package in manifest["packages"]:
-    name = package["package"]
-    if installed.get(name) != package["version"]:
-        raise SystemExit(f"The image did not install the pinned version of {name}")
-PY
+python3 "$repo/scripts/inputs.py" installed "$manifest" "$build/debian-package-inventory.tsv"
 sudo install -m 0644 "$build/debian-package-inventory.tsv" "$target/usr/local/share/doc/rpt-advanced-image/debian-package-inventory.tsv"
 in_image apt-get clean
 sudo rm -rf -- "$target/run/rpt-image-packages"
