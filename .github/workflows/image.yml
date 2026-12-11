@@ -127,7 +127,7 @@ jobs:
           echo "raw_size=$(stat --format=%s "$image")" >>"$GITHUB_OUTPUT"
           raw_sha256=$(sha256sum "$image" | cut -d' ' -f1)
           echo "raw_sha256=$raw_sha256" >>"$GITHUB_OUTPUT"
-          xz --threads=2 -6 "$image"
+          xz --threads=4 -6 "$image"
           test "$(stat --format=%s rpt-advanced-pi-arm64.img.xz)" -lt 2147483648
           sha256sum rpt-advanced-pi-arm64.img.xz packages.json cohort.json upstream.json \
             debian-package-inventory.tsv verification.txt >SHA256SUMS
