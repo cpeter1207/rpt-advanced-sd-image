@@ -3,10 +3,6 @@ name: Raspberry Pi SD image
 
 on:
   pull_request:
-  repository_dispatch:
-    types: [rpt-advanced-component-released]
-  schedule:
-    - cron: '37 */4 * * *'
   workflow_dispatch:
     inputs:
       publish:
@@ -15,14 +11,6 @@ on:
         default: false
       manifest_path:
         description: Optional exact package manifest path in this checkout
-        type: string
-        required: false
-  workflow_call:
-    inputs:
-      publish:
-        type: boolean
-        default: false
-      manifest_path:
         type: string
         required: false
 
@@ -44,7 +32,7 @@ jobs:
 
   image:
     needs: preflight
-    if: github.event_name != 'pull_request'
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
     permissions:
@@ -53,14 +41,13 @@ jobs:
       published: ${{ steps.release.outputs.published }}
     env:
       GH_TOKEN: ${{ github.token }}
-      PUBLISH: ${{ github.event_name == 'repository_dispatch' || github.event_name == 'schedule' || inputs.publish }}
+      PUBLISH: ${{ inputs.publish }}
       INPUT_MANIFEST: ${{ inputs.manifest_path }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - name: Resolve and lock released packages
-        id: cohort
         shell: bash
         run: |
           set -euo pipefail
@@ -72,41 +59,26 @@ jobs:
             printf '{}\n' >.output/input/cohort.json
             python3 scripts/inputs.py validate .output/input/packages.json
           else
-            args=()
-            if [[ "$GITHUB_EVENT_NAME" == repository_dispatch ]]; then
-              args+=(--event "$GITHUB_EVENT_PATH")
-            fi
             # A just-published component can take a few seconds to appear over HTTPS.
             for attempt in 1 2 3; do
-              if python3 scripts/resolve-release.py "${args[@]}" --output .output/input/packages.json --cohort .output/input/cohort.json; then
+              if python3 scripts/resolve-release.py --output .output/input/packages.json --cohort .output/input/cohort.json; then
                 break
               fi
               [[ "$attempt" != 3 ]]
               sleep 15
             done
           fi
-          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
-            last_tag=$(gh release list --exclude-drafts --limit 100 --json tagName --jq '[.[].tagName | select(test("^image-[0-9]+-[0-9]+$"))] | sort_by(split("-")[1:] | map(tonumber)) | last // ""')
-            if [[ -n "$last_tag" ]] &&
-               gh release download "$last_tag" --pattern packages.json --output .output/input/previous.json &&
-               cmp -s .output/input/previous.json .output/input/packages.json; then
-              echo 'skip=true' >>"$GITHUB_OUTPUT"
-            fi
-          fi
       - name: Install native image and test tools
-        if: steps.cohort.outputs.skip != 'true'
         run: |
           sudo apt-get -q update
           sudo apt-get -q install -y --no-install-recommends \
             cloud-guest-utils e2fsprogs qemu-system-arm openssh-client curl xz-utils
       - name: Build the SD image
-        if: steps.cohort.outputs.skip != 'true'
         run: bash scripts/build-image.sh .output/input/packages.json .output/result
       - name: Boot and exercise the built image
-        if: steps.cohort.outputs.skip != 'true'
         run: bash scripts/smoke-image.sh .output/result/rpt-advanced-pi-arm64.img .output/smoke
       - name: Record smoke-test output
-        if: always() && steps.cohort.outputs.skip != 'true'
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: image-verification-${{ github.run_id }}-${{ github.run_attempt }}
@@ -115,7 +87,6 @@ jobs:
           retention-days: 14
       - name: Compress and checksum the verified image
         id: compress
-        if: steps.cohort.outputs.skip != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -132,7 +103,7 @@ jobs:
           sha256sum rpt-advanced-pi-arm64.img.xz packages.json cohort.json upstream.json \
             debian-package-inventory.tsv verification.txt >SHA256SUMS
       - name: Store a candidate for manual testing
-        if: steps.cohort.outputs.skip != 'true' && env.PUBLISH != 'true'
+        if: env.PUBLISH != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: rpt-advanced-pi-arm64-${{ github.run_id }}
@@ -140,7 +111,7 @@ jobs:
           retention-days: 7
           compression-level: 0
       - name: Publish the boot-tested image
-        if: steps.cohort.outputs.skip != 'true' && env.PUBLISH == 'true'
+        if: env.PUBLISH == 'true'
         id: release
         shell: bash
         env:

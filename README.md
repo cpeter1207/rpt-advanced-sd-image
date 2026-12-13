@@ -37,6 +37,17 @@ The image's nftables input policy allows the following from any IPv4 or IPv6 sou
 
 The shipped media range matches the OS ephemeral port range. Firewalls on a router or cloud gateway still govern inbound access to the Pi. Configure service-specific gateway and TURN settings if your network requires them. The first boot enrols WebRTC using the available IPv4 route address. Update the controller's `webrtc_bind_address` if the interface address changes.
 
+### Package upgrades
+
+The image preconfigures the signed USBRadioPlus `trixie` APT source alongside the Raspberry Pi OS sources. The project source uses its own archive key through `Signed-By`. Refresh the indexes before installing available updates.
+
+```sh
+sudo apt update
+sudo apt upgrade
+```
+
+APT offers an upgrade when a newer package version is published in the signed archive. The image's `packages.json` records the exact project packages installed when the image was built. [Project package repository](https://cpeter1207.github.io/USBRadioPlus/)
+
 ## Build and verify
 
 Run [the image workflow](.github/workflows/image.yml) on an ARM64 GitHub runner. It resolves public component releases through `inputs/components.json`. To reproduce an exact component combination, pass a checked-in manifest path through the manual workflow or run the scripts on an ARM64 Linux system with GNU tools, Docker, and sudo:
@@ -49,7 +60,7 @@ bash scripts/smoke-image.sh .output/result/rpt-advanced-pi-arm64.img .output/smo
 
 Release package manifests contain a `packages` array of `package`, `version`, `architecture`, `url`, `sha256`, and `source`. Each source identifier indexes a `sources` object with the corresponding source archive's `url` and `sha256`. The installer validates every binary against the digest and its actual Debian control metadata. The console and watchdog packages come from public releases of `cpeter1207/rpt-advanced-web-console` and `cpeter1207/rpt-advanced-watchdog`.
 
-Producers dispatch `rpt-advanced-component-released` after publishing `release-manifest.json`. The payload contains `repository`, `tag`, `release_manifest`, and `manifest_sha256`. The image build verifies that exact manifest and reconciles the other components. A scheduled reconciliation also sees public component releases when a dispatch is delayed or unavailable. Independent builds can finish out of order. The Pages job chooses the highest successful published image run.
+Start image builds manually from the Raspberry Pi SD image workflow in GitHub Actions. Select **Publish** to release the verified image and update the download page. Pull requests run the input and script checks.
 
 The QEMU test boots a disposable copy with a generic AArch64 kernel. It verifies key-based SSH, the actual controller and browser sign-in services, the firewall, HTTPS bundle bytes, unauthenticated API rejection, a PAM-authenticated HAL request, and the active watchdog timer. The distributed Pi image retains its original Pi firmware and contains none of the VM's test credentials or generic kernel. Raspberry Pi firmware and radio hardware still require a physical device for acceptance testing.
 
