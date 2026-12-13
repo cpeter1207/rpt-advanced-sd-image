@@ -2,12 +2,14 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Test component pins and first-boot credential generation without mounting a disk."""
 
+import hashlib
 import importlib.util
 import json
 import os
 import subprocess
 import tempfile
 import unittest
+from email import message_from_string
 from pathlib import Path
 from unittest.mock import patch
 
@@ -81,6 +83,22 @@ class ImagerCatalog(unittest.TestCase):
 
 
 class ImageInputs(unittest.TestCase):
+    def test_image_apt_source_uses_the_pinned_project_archive_key(self):
+        overlay = ROOT / "overlay"
+        source = overlay / "etc/apt/sources.list.d/usbradioplus.sources"
+        keyring = "/usr/share/keyrings/usbradioplus-archive-keyring.asc"
+        self.assertEqual(dict(message_from_string(source.read_text(encoding="ascii"))), {
+            "Types": "deb",
+            "URIs": "https://cpeter1207.github.io/USBRadioPlus",
+            "Suites": "trixie",
+            "Components": "main",
+            "Architectures": "arm64",
+            "Signed-By": keyring,
+        })
+        key = (overlay / keyring.lstrip("/")).read_text(encoding="ascii")
+        self.assertEqual(hashlib.sha256(key.encode("ascii")).hexdigest(),
+                         "fff1f25bf2581b260671c38c09907f4a7ad335a7113fc0cadf65ca091d775240")
+
     def manifest(self, console="rpt-advanced-web-console", architecture="all"):
         rows = []
         for name, arch, repo in (

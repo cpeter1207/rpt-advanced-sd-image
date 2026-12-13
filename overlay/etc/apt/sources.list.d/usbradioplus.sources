@@ -1,0 +1,6 @@
+Types: deb
+URIs: https://cpeter1207.github.io/USBRadioPlus
+Suites: trixie
+Components: main
+Architectures: arm64
+Signed-By: /usr/share/keyrings/usbradioplus-archive-keyring.asc

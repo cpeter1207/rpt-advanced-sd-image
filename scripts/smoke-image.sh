@@ -53,8 +53,20 @@ sudo chmod 0755 "$root/usr/sbin/policy-rc.d"
 in_vm() {
     sudo chroot "$root" env DEBIAN_FRONTEND=noninteractive SYSTEMD_OFFLINE=1 "$@"
 }
-in_vm apt-get update >"$logs/smoke-kernel.log" 2>&1
-in_vm apt-get install -y --no-install-recommends linux-image-arm64 >>"$logs/smoke-kernel.log" 2>&1
+stage='verify signed APT source and project package upgrade resolution'
+in_vm apt-get -o APT::Update::Error-Mode=any update >"$logs/smoke-apt.log" 2>&1
+upgrade_packages=(rpt-advanced rpt-advanced-cli rpt-advanced-console rpt-advanced-watchdog)
+archive_packages=("${upgrade_packages[@]}" rpt-advanced-defaults)
+in_vm apt-cache madison "${archive_packages[@]}" >"$work/project-apt-versions"
+cat "$work/project-apt-versions" >>"$logs/smoke-apt.log"
+for package in "${archive_packages[@]}"; do
+    grep -Eq "^[[:space:]]*$package[[:space:]]+\|.*\| https://cpeter1207\.github\.io/USBRadioPlus trixie/main arm64 Packages$" \
+        "$work/project-apt-versions"
+done
+in_vm apt-get --simulate --only-upgrade install "${upgrade_packages[@]}" >>"$logs/smoke-apt.log" 2>&1
+
+stage='install generic kernel into disposable guest'
+in_vm apt-get install -y --no-install-recommends linux-image-arm64 >"$logs/smoke-kernel.log" 2>&1
 kernel=$(sudo find "$root/boot" -maxdepth 1 -type f -name 'vmlinuz-*-arm64' -print | sort -V | tail -1)
 [[ -n "$kernel" ]]
 initrd=${kernel/vmlinuz-/initrd.img-}
@@ -209,6 +221,6 @@ curl --fail --silent --show-error --cacert "$work/appliance-ca.pem" \
 cmp -- "$work/packaged.html" "$work/renewed.html"
 echo 'PASS: forced renewal, unchanged trust anchor, and HTTPS console after renewal.'
 browser_sign_in
-printf '%s\n' 'PASS: ARM64 guest boot, SSH, HTTP redirect, HTTPS console, PAM sign-in, HAL authentication, firewall, watchdog, and certificate renewal.' \
+printf '%s\n' 'PASS: ARM64 guest boot, signed APT refresh and project package upgrade simulation, SSH, HTTP redirect, HTTPS console, PAM sign-in, HAL authentication, firewall, watchdog, and certificate renewal.' \
     | tee "$logs/smoke-result.txt"
 cat "$logs/console-bundle.sha256" >>"$logs/smoke-result.txt"
