@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+[Unit]
+Description=Install available package updates on first boot
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+Environment=DEBIAN_FRONTEND=noninteractive
+StateDirectory=rpt-advanced-image-apt
+ExecStart=/bin/sh /usr/local/libexec/rpt-advanced-image/first-boot-apt
+Restart=on-failure
+RestartSec=5min

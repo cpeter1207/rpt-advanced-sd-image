@@ -1,0 +1,10 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+set -eu
+
+marker="${STATE_DIRECTORY:?}/complete"
+[ ! -e "$marker" ] || exit 0
+
+apt-get -o APT::Update::Error-Mode=any update
+apt-get -o DPkg::Lock::Timeout=60 -o Dpkg::Options::=--force-confold --with-new-pkgs -y upgrade
+touch -- "$marker"

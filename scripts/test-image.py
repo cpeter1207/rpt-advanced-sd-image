@@ -6,6 +6,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -13,7 +14,7 @@ from email import message_from_string
 from pathlib import Path
 from unittest.mock import patch
 
-from inputs import validate_release_manifest
+from inputs import validate_release_manifest, verify_archive_versions
 
 ROOT = Path(__file__).resolve().parents[1]
 PROVISION = ROOT / "overlay/usr/local/libexec/rpt-advanced-image/provision.py"
@@ -28,6 +29,37 @@ release_spec.loader.exec_module(release)
 page_spec = importlib.util.spec_from_file_location("download_page", ROOT / "scripts/download-page.py")
 page = importlib.util.module_from_spec(page_spec)
 page_spec.loader.exec_module(page)
+
+
+class FirstBootApt(unittest.TestCase):
+    def test_update_and_upgrade_are_retried_then_skipped_after_completion(self):
+        update = "-o APT::Update::Error-Mode=any update"
+        upgrade = "-o DPkg::Lock::Timeout=60 -o Dpkg::Options::=--force-confold --with-new-pkgs -y upgrade"
+        helper = ROOT / "overlay/usr/local/libexec/rpt-advanced-image/first-boot-apt"
+        for failed_step, first_calls in (("update", [update]), ("upgrade", [update, upgrade])):
+            with self.subTest(failed_step=failed_step), tempfile.TemporaryDirectory() as directory:
+                state = Path(directory)
+                bin_dir = state / "bin"
+                bin_dir.mkdir()
+                apt_get = bin_dir / "apt-get"
+                shutil.copyfile(ROOT / "scripts/first-boot-apt-stub.sh", apt_get)
+                apt_get.chmod(0o755)
+                env = dict(os.environ, DEBIAN_FRONTEND="noninteractive",
+                           STATE_DIRECTORY=str(state), PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+                (state / f"fail-{failed_step}").touch()
+                marker = state / "complete"
+                trace = state / "apt-calls"
+                attempted = subprocess.run(["sh", helper], env=env, capture_output=True)
+                self.assertEqual(attempted.returncode, 100, attempted.stderr)
+                self.assertFalse(marker.exists())
+                self.assertEqual(trace.read_text().splitlines(), first_calls)
+
+                subprocess.run(["sh", helper], env=env, check=True)
+                self.assertTrue(marker.is_file())
+                self.assertEqual(trace.read_text().splitlines(), first_calls + [update, upgrade])
+
+                subprocess.run(["sh", helper], env=env, check=True)
+                self.assertEqual(trace.read_text().splitlines(), first_calls + [update, upgrade])
 
 
 class ImagerCatalog(unittest.TestCase):
@@ -83,6 +115,20 @@ class ImagerCatalog(unittest.TestCase):
 
 
 class ImageInputs(unittest.TestCase):
+    def test_archive_must_offer_every_manifest_package_at_its_installed_version_or_newer(self):
+        packages = [
+            {"package": "rpt-advanced-defaults", "version": "1.0.0-1"},
+            {"package": "librptadv-new-component1", "version": "1.0.0~alpha9-1"},
+        ]
+        source = "https://cpeter1207.github.io/USBRadioPlus trixie/main arm64 Packages"
+        defaults = f"rpt-advanced-defaults | 1.0.0-1 | {source}\n"
+        old_library = f"librptadv-new-component1 | 1.0.0~alpha8-1 | {source}\n"
+        new_library = f"librptadv-new-component1 | 1.0.0~alpha10-1 | {source}\n"
+        verify_archive_versions(packages, defaults + old_library + new_library)
+        for listing in (defaults, defaults + old_library, defaults + new_library.replace("trixie", "bookworm")):
+            with self.subTest(listing=listing), self.assertRaisesRegex(ValueError, "librptadv-new-component1"):
+                verify_archive_versions(packages, listing)
+
     def test_image_apt_source_uses_the_pinned_project_archive_key(self):
         overlay = ROOT / "overlay"
         source = overlay / "etc/apt/sources.list.d/usbradioplus.sources"

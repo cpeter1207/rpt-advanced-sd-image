@@ -39,14 +39,16 @@ The shipped media range matches the OS ephemeral port range. Firewalls on a rout
 
 ### Package upgrades
 
-The image preconfigures the signed USBRadioPlus `trixie` APT source alongside the Raspberry Pi OS sources. The project source uses its own archive key through `Signed-By`. Refresh the indexes before installing available updates.
+The image preconfigures the signed USBRadioPlus `trixie` APT source alongside the Raspberry Pi OS sources. The project source uses its own archive key through `Signed-By`. After the network comes online on first boot, the image refreshes package indexes and installs available upgrades in the background. It keeps locally modified package configuration and leaves any reboot to the operator. A failed update retries every five minutes until both steps succeed. Follow progress with `journalctl -u rpt-advanced-image-apt.service`.
+
+For later updates, refresh the indexes before installing available upgrades.
 
 ```sh
 sudo apt update
 sudo apt upgrade
 ```
 
-APT offers an upgrade when a newer package version is published in the signed archive. The image's `packages.json` records the exact project packages installed when the image was built. [Project package repository](https://cpeter1207.github.io/USBRadioPlus/)
+APT offers an upgrade when a newer package version is published in the signed archive and can install newly required dependencies from that archive. The image's `packages.json` records the exact project packages installed when the image was built. The image smoke check verifies that the archive offers every package recorded there. [Project package repository](https://cpeter1207.github.io/USBRadioPlus/)
 
 ## Build and verify
 
@@ -62,7 +64,7 @@ Release package manifests contain a `packages` array of `package`, `version`, `a
 
 Start image builds manually from the Raspberry Pi SD image workflow in GitHub Actions. Select **Publish** to release the verified image and update the download page. Pull requests run the input and script checks.
 
-The QEMU test boots a disposable copy with a generic AArch64 kernel. It verifies key-based SSH, the actual controller and browser sign-in services, the firewall, HTTPS bundle bytes, unauthenticated API rejection, a PAM-authenticated HAL request, and the active watchdog timer. The distributed Pi image retains its original Pi firmware and contains none of the VM's test credentials or generic kernel. Raspberry Pi firmware and radio hardware still require a physical device for acceptance testing.
+The QEMU test boots a disposable copy with a generic AArch64 kernel. It verifies key-based SSH, the actual controller and browser sign-in services, the firewall, HTTPS bundle bytes, unauthenticated API rejection, a PAM-authenticated HAL request, and the active watchdog timer. It refreshes the signed APT indexes and simulates a project package upgrade. A service-specific APT stub exercises first-boot retry and completion while keeping the VM's test packages at their image versions. The generic kernel and temporary login are confined to the VM copy. The distributed Pi image retains its original Pi firmware. Raspberry Pi firmware and radio hardware still require a physical device for acceptance testing.
 
 The verified compressed image, checksum, and release-specific Imager catalog stay in GitHub Releases. GitHub Pages serves the download index and a stable copy of the catalog for the newest published image.
 

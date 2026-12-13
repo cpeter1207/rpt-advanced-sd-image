@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+[Unit]
+Description=Schedule first-boot package updates
+ConditionPathExists=!/var/lib/rpt-advanced-image-apt/complete
+
+[Timer]
+OnBootSec=30s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

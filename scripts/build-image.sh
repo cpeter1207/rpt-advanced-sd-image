@@ -119,7 +119,7 @@ sudo systemctl --root="$target" enable \
     rpt-advanced-image-provision.service rpt-advanced-image-activate.service \
     rpt-advanced.service rpt-advanced-accounts.service nginx.service \
     rpt-advanced-dex.service rpt-advanced-oauth.service rpt-advanced-watchdog.timer \
-    rpt-advanced-image-renew.timer
+    rpt-advanced-image-renew.timer rpt-advanced-image-apt.timer
 
 sudo install -d -m 0755 "$target/usr/local/share/doc/rpt-advanced-image"
 sudo install -m 0644 "$repo/COPYING" "$target/usr/local/share/doc/rpt-advanced-image/COPYING"

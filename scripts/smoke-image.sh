@@ -55,15 +55,13 @@ in_vm() {
 }
 stage='verify signed APT source and project package upgrade resolution'
 in_vm apt-get -o APT::Update::Error-Mode=any update >"$logs/smoke-apt.log" 2>&1
-upgrade_packages=(rpt-advanced rpt-advanced-cli rpt-advanced-console rpt-advanced-watchdog)
-archive_packages=("${upgrade_packages[@]}" rpt-advanced-defaults)
+manifest="$root/usr/local/share/doc/rpt-advanced-image/packages.json"
+python3 -B "$repo/scripts/inputs.py" package-names "$manifest" >"$work/project-package-names"
+mapfile -t archive_packages <"$work/project-package-names"
 in_vm apt-cache madison "${archive_packages[@]}" >"$work/project-apt-versions"
 cat "$work/project-apt-versions" >>"$logs/smoke-apt.log"
-for package in "${archive_packages[@]}"; do
-    grep -Eq "^[[:space:]]*$package[[:space:]]+\|.*\| https://cpeter1207\.github\.io/USBRadioPlus trixie/main arm64 Packages$" \
-        "$work/project-apt-versions"
-done
-in_vm apt-get --simulate --only-upgrade install "${upgrade_packages[@]}" >>"$logs/smoke-apt.log" 2>&1
+python3 -B "$repo/scripts/inputs.py" verify-apt "$manifest" "$work/project-apt-versions"
+in_vm apt-get --simulate install "${archive_packages[@]}" >>"$logs/smoke-apt.log" 2>&1
 
 stage='install generic kernel into disposable guest'
 in_vm apt-get install -y --no-install-recommends linux-image-arm64 >"$logs/smoke-kernel.log" 2>&1
@@ -78,6 +76,22 @@ grep -Eq '/virtio_blk\.ko(\.(xz|zst|gz))?$' "$logs/smoke-initramfs.log"
 test -f "$initrd"
 sudo install -o "$(id -u)" -g "$(id -g)" -m 0600 "$kernel" "$work/vmlinuz"
 sudo install -o "$(id -u)" -g "$(id -g)" -m 0600 "$initrd" "$work/initrd.img"
+
+stage='prepare the disposable first-boot APT fixture'
+# Keep the release package versions pinned while testing the first-boot unit.
+sudo systemctl --root="$root" is-enabled rpt-advanced-image-apt.timer >"$logs/smoke-first-boot-apt.log"
+apt_state=/var/lib/rpt-advanced-image-apt
+sudo test ! -e "$root$apt_state/complete"
+sudo install -d -m 0755 "$root$apt_state"
+sudo touch "$root$apt_state/fail-update"
+sudo install -D -m 0755 "$repo/scripts/first-boot-apt-stub.sh" \
+    "$root/usr/local/libexec/rpt-advanced-image/smoke-bin/apt-get"
+sudo install -d -m 0755 "$root/etc/systemd/system/rpt-advanced-image-apt.service.d"
+sudo tee "$root/etc/systemd/system/rpt-advanced-image-apt.service.d/smoke.conf" >/dev/null <<'UNIT'
+[Service]
+Environment=PATH=/usr/local/libexec/rpt-advanced-image/smoke-bin:/usr/sbin:/usr/bin:/sbin:/bin
+RestartSec=1s
+UNIT
 
 ssh-keygen -q -t ed25519 -N '' -f "$work/operator"
 openssl rand -hex 24 >"$work/password"
@@ -156,6 +170,24 @@ stage='verify controller, services, timers, and firewall'
     sudo rpt-advanced-cli get rpt:health' >"$logs/smoke-services.log"
 
 echo 'PASS: first-boot enrollment, controller service, local API health, and watchdog.'
+stage='verify first-boot APT scheduling, retry, and completion'
+"${remote[@]}" 'sudo sh -se' >>"$logs/smoke-first-boot-apt.log" 2>&1 <<'SH'
+state=/var/lib/rpt-advanced-image-apt
+unit=rpt-advanced-image-apt.service
+for attempt in $(seq 1 45); do
+    if test -f "$state/complete"; then break; fi
+    sleep 1
+done
+journalctl -b -u "$unit" --no-pager
+test -f "$state/complete"
+systemctl restart "$unit"
+diff - "$state/apt-calls" <<'CALLS'
+-o APT::Update::Error-Mode=any update
+-o APT::Update::Error-Mode=any update
+-o DPkg::Lock::Timeout=60 -o Dpkg::Options::=--force-confold --with-new-pkgs -y upgrade
+CALLS
+SH
+
 stage='read first-boot trust anchor'
 "${remote[@]}" 'cat /etc/rpt_advanced/appliance-ca.pem' >"$work/appliance-ca.pem"
 stage='fetch HTTPS console with first-boot trust anchor'
@@ -221,6 +253,6 @@ curl --fail --silent --show-error --cacert "$work/appliance-ca.pem" \
 cmp -- "$work/packaged.html" "$work/renewed.html"
 echo 'PASS: forced renewal, unchanged trust anchor, and HTTPS console after renewal.'
 browser_sign_in
-printf '%s\n' 'PASS: ARM64 guest boot, signed APT refresh and project package upgrade simulation, SSH, HTTP redirect, HTTPS console, PAM sign-in, HAL authentication, firewall, watchdog, and certificate renewal.' \
+printf '%s\n' 'PASS: ARM64 guest boot, signed APT refresh, project package upgrade simulation, first-boot APT retry and completion with a stub, SSH, HTTP redirect, HTTPS console, PAM sign-in, HAL authentication, firewall, watchdog, and certificate renewal.' \
     | tee "$logs/smoke-result.txt"
 cat "$logs/console-bundle.sha256" >>"$logs/smoke-result.txt"
