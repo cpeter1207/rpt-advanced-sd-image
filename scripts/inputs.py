@@ -21,6 +21,7 @@ PUBLIC_RELEASES = {
     "rpt-advanced-console": "https://github.com/cpeter1207/rpt-advanced-web-console/releases/download/",
     "rpt-advanced-watchdog": "https://github.com/cpeter1207/rpt-advanced-watchdog/releases/download/",
 }
+APT_INDEX = "https://cpeter1207.github.io/USBRadioPlus trixie/main arm64 Packages"
 
 
 def require(condition, message):
@@ -114,6 +115,27 @@ def validate_release_manifest(path, *, component=None):
     return manifest
 
 
+def verify_archive_versions(packages, listing):
+    indexed = {}
+    for line in listing.splitlines():
+        columns = [column.strip() for column in line.split("|", 2)]
+        if len(columns) == 3 and columns[2] == APT_INDEX:
+            name, version, _ = columns
+            indexed.setdefault(name, []).append(version)
+    missing = []
+    for item in packages:
+        name, installed = item["package"], item["version"]
+        if not any(
+            subprocess.run(
+                ["dpkg", "--compare-versions", version, "ge", installed],
+                check=False,
+            ).returncode == 0
+            for version in indexed.get(name, ())
+        ):
+            missing.append(f"{name} (at least {installed})")
+    require(not missing, "signed project APT archive is missing " + ", ".join(missing))
+
+
 def fetch_verified(url, sha256, target):
     with target.with_suffix(target.suffix + ".partial").open("xb") as partial:
         temporary = Path(partial.name)
@@ -149,7 +171,9 @@ def fetch_packages(manifest, directory):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["validate", "packages", "upstream", "value"])
+    parser.add_argument(
+        "command", choices=["validate", "packages", "package-names", "verify-apt", "upstream", "value"]
+    )
     parser.add_argument("input")
     parser.add_argument("output", nargs="?")
     args = parser.parse_args()
@@ -157,6 +181,13 @@ def main():
         validate_release_manifest(Path(args.input))
     elif args.command == "packages":
         fetch_packages(validate_release_manifest(Path(args.input)), Path(args.output))
+    elif args.command == "package-names":
+        manifest = validate_release_manifest(Path(args.input))
+        for item in manifest["packages"]:
+            print(item["package"])
+    elif args.command == "verify-apt":
+        manifest = validate_release_manifest(Path(args.input))
+        verify_archive_versions(manifest["packages"], Path(args.output).read_text(encoding="utf-8"))
     else:
         selected = read_json(UPSTREAM)[args.input]
         if args.command == "upstream":
