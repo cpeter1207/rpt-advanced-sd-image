@@ -151,6 +151,7 @@ class ImageInputs(unittest.TestCase):
             ("rpt-advanced", "arm64", "rpt_advanced"),
             ("rpt-advanced-cli", "arm64", "rpt_advanced"),
             ("rpt-advanced-console", architecture, console),
+            ("rpt-advanced-defaults", "all", "rpt-advanced-defaults"),
             ("rpt-advanced-watchdog", "all", "rpt-advanced-watchdog"),
         ):
             rows.append({
@@ -191,6 +192,24 @@ class ImageInputs(unittest.TestCase):
                 "/cpeter1207/rpt-advanced-watchdog/", "/other/watchdog/")))
             manifest.write_text(json.dumps(value), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "watchdog must come from its public release"):
+                validate_release_manifest(manifest)
+
+    def test_requires_the_released_factory_defaults(self):
+        repository = "cpeter1207/rpt-advanced-defaults"
+        inventory = json.loads((ROOT / "inputs/components.json").read_text(encoding="utf-8"))
+        self.assertIn(repository, inventory)
+        with tempfile.TemporaryDirectory() as directory:
+            manifest = Path(directory) / "packages.json"
+            value = self.manifest()
+            defaults = next(row for row in value["packages"] if row["package"] == "rpt-advanced-defaults")
+            value["packages"].remove(defaults)
+            manifest.write_text(json.dumps(value), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "missing required all package: rpt-advanced-defaults"):
+                validate_release_manifest(manifest)
+
+            value["packages"].append(dict(defaults, url=defaults["url"].replace(repository, "other/defaults")))
+            manifest.write_text(json.dumps(value), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "defaults must come from its public release"):
                 validate_release_manifest(manifest)
 
     def test_rejects_ambiguity_and_missing_corresponding_source(self):
@@ -296,8 +315,9 @@ class ImageInputs(unittest.TestCase):
     def test_release_dispatch_pins_the_requested_component(self):
         controller = "cpeter1207/rpt_advanced"
         console = "cpeter1207/rpt-advanced-web-console"
+        defaults = "cpeter1207/rpt-advanced-defaults"
         watchdog = "cpeter1207/rpt-advanced-watchdog"
-        pins = {controller: "v0.1.0", console: "v0.2.0", watchdog: "v0.1.0-alpha1"}
+        pins = {controller: "v0.1.0", console: "v0.2.0", defaults: "v1.0.0", watchdog: "v0.1.0-alpha1"}
         manifest = self.manifest()
         requested = {
             "repository": controller, "tag": pins[controller],
@@ -340,11 +360,13 @@ class ImageInputs(unittest.TestCase):
             packages, cohort = release.resolve(list(pins), requested)
             self.assertEqual(cohort[controller]["tag"], "v0.1.0")
             self.assertEqual(cohort[console]["tag"], "v0.2.0")
+            self.assertEqual(cohort[defaults]["tag"], "v1.0.0")
             self.assertEqual(cohort[watchdog]["tag"], "v0.1.0-alpha1")
             self.assertEqual({row["package"] for row in packages["packages"]},
-                             {"rpt-advanced", "rpt-advanced-cli", "rpt-advanced-console", "rpt-advanced-watchdog"})
+                             {row["package"] for row in manifest["packages"]})
             self.assertEqual(set(packages["sources"]), {
-                "cpeter1207.rpt_advanced", "cpeter1207.rpt-advanced-web-console", "cpeter1207.rpt-advanced-watchdog",
+                "cpeter1207.rpt_advanced", "cpeter1207.rpt-advanced-web-console",
+                "cpeter1207.rpt-advanced-defaults", "cpeter1207.rpt-advanced-watchdog",
             })
             with self.assertRaisesRegex(ValueError, "digest mismatch"):
                 release.resolve(list(pins), dict(requested, manifest_sha256="b" * 64))

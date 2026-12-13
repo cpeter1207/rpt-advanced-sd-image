@@ -15,10 +15,12 @@ COHORT = {
     "rpt-advanced": "arm64",
     "rpt-advanced-console": "all",
     "rpt-advanced-cli": "arm64",
+    "rpt-advanced-defaults": "all",
     "rpt-advanced-watchdog": "all",
 }
 PUBLIC_RELEASES = {
     "rpt-advanced-console": "https://github.com/cpeter1207/rpt-advanced-web-console/releases/download/",
+    "rpt-advanced-defaults": "https://github.com/cpeter1207/rpt-advanced-defaults/releases/download/",
     "rpt-advanced-watchdog": "https://github.com/cpeter1207/rpt-advanced-watchdog/releases/download/",
 }
 APT_INDEX = "https://cpeter1207.github.io/USBRadioPlus trixie/main arm64 Packages"
