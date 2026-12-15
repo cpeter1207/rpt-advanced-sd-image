@@ -20,8 +20,8 @@ from inputs import validate_release_manifest, verify_archive_versions
 
 ROOT = Path(__file__).resolve().parents[1]
 MANAGEMENT = "rpt-advanced-management"
-TEST_PUBLISHER = "fixture/management"
-TEST_PREFIX = f"https://github.com/{TEST_PUBLISHER}/releases/download/"
+MANAGEMENT_PUBLISHER = "cpeter1207/rpt-advanced-management-releases"
+MANAGEMENT_PREFIX = f"https://github.com/{MANAGEMENT_PUBLISHER}/releases/download/"
 PROVISION = ROOT / "overlay/usr/local/libexec/rpt-advanced-image/provision.py"
 spec = importlib.util.spec_from_file_location("image_provision", PROVISION)
 provision = importlib.util.module_from_spec(spec)
@@ -386,22 +386,31 @@ class ImagerCatalog(unittest.TestCase):
 
 
 class ImageInputs(unittest.TestCase):
-    def setUp(self):
-        self.approved = patch.dict(inputs.PUBLIC_RELEASES, {MANAGEMENT: TEST_PREFIX})
-        self.approved.start()
-        self.addCleanup(self.approved.stop)
+    def test_inventory_uses_the_public_management_release_repository(self):
+        inventory = inputs.read_json(ROOT / "inputs/components.json")
+        self.assertEqual(inventory.count(MANAGEMENT_PUBLISHER), 1)
+        self.assertNotIn(MANAGEMENT_PUBLISHER.removesuffix("-releases"), inventory)
+        self.assertEqual(inputs.PUBLIC_RELEASES[MANAGEMENT], MANAGEMENT_PREFIX)
+        inputs.check_management_publisher(inventory)
 
     def test_management_requires_an_approved_publisher_and_bound_source(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "packages.json"
-            manifest = self.manifest()
-            path.write_text(json.dumps(manifest))
-            with patch.dict(inputs.PUBLIC_RELEASES, {MANAGEMENT: None}), self.assertRaisesRegex(ValueError, "publisher"):
-                validate_release_manifest(path)
-            manifest["sources"]["management"]["url"] = TEST_PREFIX + "v0.0.0/source.tar.gz"
-            path.write_text(json.dumps(manifest))
-            with self.assertRaisesRegex(ValueError, "source release"):
-                validate_release_manifest(path)
+            private = MANAGEMENT_PUBLISHER.removesuffix("-releases")
+            for publisher in (private, "other/rpt-advanced-management-releases"):
+                manifest = self.manifest()
+                package = next(row for row in manifest["packages"] if row["package"] == MANAGEMENT)
+                package["url"] = package["url"].replace(MANAGEMENT_PUBLISHER, publisher)
+                path.write_text(json.dumps(manifest))
+                with self.subTest(publisher=publisher), self.assertRaisesRegex(ValueError, "public release repository"):
+                    validate_release_manifest(path)
+            for url in (MANAGEMENT_PREFIX + "v0.0.0/source.tar.gz",
+                        f"https://github.com/{private}/releases/download/v0.1.0-alpha1/source.tar.gz"):
+                manifest = self.manifest()
+                manifest["sources"]["management"]["url"] = url
+                path.write_text(json.dumps(manifest))
+                with self.subTest(url=url), self.assertRaisesRegex(ValueError, "source release"):
+                    validate_release_manifest(path)
 
     def test_requires_compatible_management_controller_and_runtime_versions(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -453,8 +462,12 @@ class ImageInputs(unittest.TestCase):
                 inputs.verify_signed_selection(rows, records, candidate, held)
 
     def test_management_cannot_be_resolved_without_an_approved_publisher(self):
-        with self.assertRaisesRegex(ValueError, "publisher"):
-            release.resolve(["cpeter1207/rpt_advanced"], {})
+        with patch.object(release, "select_release") as fetch:
+            for repo in ("cpeter1207/rpt_advanced", MANAGEMENT_PUBLISHER.removesuffix("-releases"),
+                         "other/rpt-advanced-management-releases"):
+                with self.subTest(repo=repo), self.assertRaisesRegex(ValueError, "publisher"):
+                    release.resolve([repo], {})
+            fetch.assert_not_called()
 
     def test_archive_must_offer_every_manifest_package_at_its_installed_version_or_newer(self):
         packages = [
@@ -493,7 +506,7 @@ class ImageInputs(unittest.TestCase):
             ("rpt-advanced-cli", "arm64", "rpt_advanced"),
             ("librptadv-product3", "arm64", "rpt_advanced"),
             ("librptadvschedule1", "arm64", "librptadvschedule"),
-            (MANAGEMENT, "arm64", TEST_PUBLISHER),
+            (MANAGEMENT, "arm64", MANAGEMENT_PUBLISHER.split("/")[1]),
             ("rpt-advanced-console", architecture, console),
             ("rpt-advanced-defaults", "all", "rpt-advanced-defaults"),
             ("rpt-advanced-watchdog", "all", "rpt-advanced-watchdog"),
@@ -505,9 +518,10 @@ class ImageInputs(unittest.TestCase):
             })
         management = next(row for row in rows if row["package"] == MANAGEMENT)
         management.update(source="management", version="0.1.0~alpha1-1",
-                          url=TEST_PREFIX + "v0.1.0-alpha1/management_arm64.deb")
+                          url=MANAGEMENT_PREFIX + "v0.1.0-alpha1/rpt-advanced-management_0.1.0.alpha1-1_arm64.deb")
         return {"packages": rows, "sources": {
-            "management": {"url": TEST_PREFIX + "v0.1.0-alpha1/source.tar.gz", "sha256": "c" * 64},
+            "management": {"url": MANAGEMENT_PREFIX + "v0.1.0-alpha1/rpt-advanced-management-0.1.0-alpha1.tar.gz",
+                           "sha256": "c" * 64},
             "release": {"url": "https://example.invalid/source.tar.gz", "sha256": "b" * 64}
         }}
 
@@ -696,7 +710,7 @@ class ImageInputs(unittest.TestCase):
         defaults = "cpeter1207/rpt-advanced-defaults"
         watchdog = "cpeter1207/rpt-advanced-watchdog"
         pins = {controller: "v0.1.0", console: "v0.2.0", defaults: "v1.0.0", watchdog: "v0.1.0-alpha1"}
-        pins.update({TEST_PUBLISHER: "v0.1.0-alpha1", "cpeter1207/librptadvschedule": "v0.1.0-alpha3"})
+        pins.update({MANAGEMENT_PUBLISHER: "v0.1.0-alpha1", "cpeter1207/librptadvschedule": "v0.1.0-alpha3"})
         manifest = self.manifest()
         requested = {
             "repository": controller, "tag": pins[controller],
@@ -741,12 +755,13 @@ class ImageInputs(unittest.TestCase):
             self.assertEqual(cohort[console]["tag"], "v0.2.0")
             self.assertEqual(cohort[defaults]["tag"], "v1.0.0")
             self.assertEqual(cohort[watchdog]["tag"], "v0.1.0-alpha1")
+            self.assertEqual(cohort[MANAGEMENT_PUBLISHER]["tag"], "v0.1.0-alpha1")
             self.assertEqual({row["package"] for row in packages["packages"]},
                              {row["package"] for row in manifest["packages"]})
             self.assertEqual(set(packages["sources"]), {
                 "cpeter1207.rpt_advanced", "cpeter1207.rpt-advanced-web-console",
                 "cpeter1207.rpt-advanced-defaults", "cpeter1207.rpt-advanced-watchdog",
-                "fixture.management", "cpeter1207.librptadvschedule",
+                "cpeter1207.rpt-advanced-management-releases", "cpeter1207.librptadvschedule",
             })
             with self.assertRaisesRegex(ValueError, "digest mismatch"):
                 release.resolve(list(pins), dict(requested, manifest_sha256="b" * 64))

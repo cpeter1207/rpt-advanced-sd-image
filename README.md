@@ -136,7 +136,9 @@ bash scripts/build-image.sh packages.json .output/result
 bash scripts/smoke-image.sh .output/result/rpt-advanced-pi-arm64.img .output/smoke
 ```
 
-Release package manifests contain a `packages` array of `package`, `version`, `architecture`, `url`, `sha256`, and `source`. Each source identifier indexes a `sources` object with the corresponding source archive's `url` and `sha256`. The installer validates every binary against the digest and its actual Debian control metadata. The console and watchdog packages come from public releases of `cpeter1207/rpt-advanced-web-console` and `cpeter1207/rpt-advanced-watchdog`. The management package and corresponding source must come from the same approved public release. Resolution and migration stay blocked until that publisher is configured.
+Release package manifests contain a `packages` array of `package`, `version`, `architecture`, `url`, `sha256`, and `source`. Each source identifier indexes a `sources` object with the corresponding source archive's `url` and `sha256`. The installer validates every binary against the digest and its actual Debian control metadata. The console and watchdog packages come from public releases of `cpeter1207/rpt-advanced-web-console` and `cpeter1207/rpt-advanced-watchdog`.
+
+The management package and its corresponding source archive must come from the same tagged release of [cpeter1207/rpt-advanced-management-releases](https://github.com/cpeter1207/rpt-advanced-management-releases/releases). The image build verifies both downloads against the release manifest.
 
 Start image builds manually from the Raspberry Pi SD image workflow in GitHub Actions. Select **Publish** to release the verified image and update the download page. Pull requests run the input and script checks.
 

@@ -35,9 +35,7 @@ COHORT = {
     "rpt-advanced-watchdog": "all",
 }
 PUBLIC_RELEASES = {
-    # Select the vetted public publisher together with inputs/components.json.
-    # The private development repository is never a public release source.
-    MANAGEMENT: None,
+    MANAGEMENT: "https://github.com/cpeter1207/rpt-advanced-management-releases/releases/download/",
     "rpt-advanced-console": "https://github.com/cpeter1207/rpt-advanced-web-console/releases/download/",
     "rpt-advanced-defaults": "https://github.com/cpeter1207/rpt-advanced-defaults/releases/download/",
     "rpt-advanced-watchdog": "https://github.com/cpeter1207/rpt-advanced-watchdog/releases/download/",
