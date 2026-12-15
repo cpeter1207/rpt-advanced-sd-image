@@ -148,6 +148,8 @@ for _ in {1..72}; do
         exit 1
     fi
     if "${remote[@]}" 'sudo test -f /var/lib/rpt-advanced/image-activated &&
+        systemctl is-active --quiet rpt-advanced-management.service &&
+        sudo mountpoint --quiet /mnt/rpt-advanced-backups &&
         systemctl is-active --quiet rpt-advanced-oauth.service' 2>/dev/null; then
         break
     fi
@@ -197,7 +199,14 @@ management() {
 }
 # The authorized proxy still needs a valid browser principal. Other TLS
 # identities must get no HTTP response from this listener.
-test "$(management --cert appliance-proxy-leaf-chain.pem --key appliance-proxy-leaf.key)" = 403
+for attempt in $(seq 1 10); do
+    proxy_status=$(management --cert appliance-proxy-leaf-chain.pem --key appliance-proxy-leaf.key || :)
+    case "$proxy_status" in
+        000|503) sleep 1 ;;
+        *) break ;;
+    esac
+done
+test "$proxy_status" = 403
 test "$(management)" = 000
 for leaf in probe-leaf operator-leaf proxy-leaf; do
     test "$(management --cert "$leaf-chain.pem" --key "$leaf.key")" = 000
@@ -258,9 +267,10 @@ browser_sign_in() {
     "${remote[@]}" "python3 -I - $domain /home/rpt-smoke/smoke-password ${1:-check}" <"$repo/scripts/smoke-login.py"
 }
 browser_sign_in submit
-stage='verify receipt recovery and independent appliance discovery'
+stage='verify the admitted backup receipt across a management restart'
 "${remote[@]}" 'sudo systemctl restart rpt-advanced-management.service'
 browser_sign_in receipt
+stage='verify independent discovery, stale write rejection and receipt replay with the controller stopped'
 "${remote[@]}" 'sudo systemctl stop rpt-advanced.service'
 browser_sign_in offline
 "${remote[@]}" 'sudo sh -se' <<'SH'

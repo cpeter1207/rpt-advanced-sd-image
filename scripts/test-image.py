@@ -11,9 +11,12 @@ import subprocess
 import tempfile
 import unittest
 from email import message_from_string
+from io import BytesIO
 from itertools import cycle
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
 import inputs
 from inputs import validate_release_manifest, verify_archive_versions
@@ -34,6 +37,104 @@ release_spec.loader.exec_module(release)
 page_spec = importlib.util.spec_from_file_location("download_page", ROOT / "scripts/download-page.py")
 page = importlib.util.module_from_spec(page_spec)
 page_spec.loader.exec_module(page)
+
+
+smoke_spec = importlib.util.spec_from_file_location("smoke_login", ROOT / "scripts/smoke-login.py")
+smoke = importlib.util.module_from_spec(smoke_spec)
+smoke_spec.loader.exec_module(smoke)
+
+
+class ManagementSmoke(unittest.TestCase):
+    host = "https://fixture.local"
+    root = "/api/v1/management/"
+    operations = root + "operations/"
+    boot = "12222222-1111-4111-8111-111111111111"
+    request = "23333333-1111-4111-8111-111111111111"
+    path = operations + boot + "/" + request + "/"
+
+    def setUp(self):
+        self.config = {"submitted": True, "action": {"action": "create_backup"}}
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.object(Path, "home", return_value=Path(directory)))
+        self.enterContext(patch.object(smoke, "uuid4", return_value=self.request))
+        self.enterContext(patch.object(smoke.time, "sleep"))
+        self.browser = Mock()
+        self.cookies = [SimpleNamespace(name="__Host-rpt-csrf", value="a" * 32)]
+        self.links = {"_links": {key: {"href": self.root + route} for key, route in (
+            ("rpt:health", "health/"), ("describedby", "openapi.json"),
+            ("rpt:backup-schedule", "backup-schedule/"), ("rpt:backup-destination", "backup-destination/"),
+            ("rpt:operations", "operations/"))}}
+        self.schedule = {"configuration": {"enabled": False, "at": ""}, "status": {"generation": "initial"}}
+        self.ready = [self.links, {"status": {"worker": True}}, {"paths": {"health": {}}}, self.schedule,
+                      {"configuration": {"kind": "local"}, "status": {"ready": True}}]
+
+    def respond(self, *rows):
+        def response(row):
+            code, document = row if isinstance(row, tuple) else (200, row)
+            data = BytesIO(json.dumps(document).encode())
+            if code >= 400:
+                return HTTPError(self.host, code, "fixture", {}, data)
+            data.status = code
+            return data
+        self.browser.open.side_effect = [response(row) for row in rows]
+
+    def operation(self, state, **fields):
+        return {"_links": {"self": {"href": self.path}}, "configuration": self.config,
+                "receipt": {"state": state, **fields}}
+
+    def test_authenticated_discovery_waits_for_listener_and_worker_but_rejects_denial(self):
+        self.respond((502, {}), self.links, {"status": {"worker": False}}, *self.ready)
+        smoke.management(self.browser, self.cookies, self.host, "check")
+        self.respond((403, {}), *self.ready)
+        with self.assertRaises(HTTPError):
+            smoke.management(self.browser, self.cookies, self.host, "check")
+        self.respond(*[(502, {})] * 10)
+        with self.assertRaisesRegex(SystemExit, "did not become ready"):
+            smoke.management(self.browser, self.cookies, self.host, "check")
+
+    def test_busy_retries_same_request_and_stale_schedule_write_changes_nothing(self):
+        template = self.operations + self.boot + "/{request}/"
+        busy = (409, {"error": {"code": "busy"}})
+        self.respond(*self.ready, {"_links": {"rpt:request": {"href": template}}},
+                     (403, {}), busy, (202, self.operation("queued")), self.operation("running"),
+                     (412, {"error": {"code": "stale"}}), self.schedule)
+        smoke.management(self.browser, self.cookies, self.host, "submit")
+        writes = [call.args[0] for call in self.browser.open.call_args_list if call.args[0].get_method() == "PUT"]
+        self.assertNotIn("X-csrf-token", writes[0].headers)
+        self.assertEqual([(w.full_url, json.loads(w.data)) for w in writes[1:4]],
+                         [(self.host + self.path, {"configuration": self.config})] * 3)
+        self.assertEqual(writes[-1].full_url, self.host + self.root + "backup-schedule/")
+        self.assertIn("If-match", writes[-1].headers)
+        self.assertNotIn("If-none-match", writes[-1].headers)
+
+    def test_only_busy_conflicts_are_retried_and_retries_are_bounded(self):
+        for code, attempts in (("frozen", 1), ("busy", 6)):
+            self.browser.reset_mock()
+            self.respond(*[(409, {"error": {"code": code}})] * attempts)
+            with self.assertRaises(HTTPError):
+                smoke.put(self.browser, self.host + self.path, {}, {})
+            self.assertEqual(self.browser.open.call_count, attempts)
+
+    def test_offline_retry_must_preserve_successful_receipt_after_new_boot(self):
+        (Path.home() / "smoke-backup").write_text(self.path)
+        success = self.operation("succeeded", result={"backup_id": "original"})
+        history = {"boot_id": self.request}
+        self.respond(*self.ready, {"boot_id": self.boot})
+        with self.assertRaisesRegex(SystemExit, "did not restart"):
+            smoke.management(self.browser, self.cookies, self.host, "receipt")
+        self.respond(*self.ready, history, self.operation("running"), success)
+        smoke.management(self.browser, self.cookies, self.host, "receipt")
+        stale = (412, {"error": {"code": "stale"}})
+        self.respond(*self.ready, history, success, stale, success, success)
+        smoke.management(self.browser, self.cookies, self.host, "offline")
+        self.assertEqual(self.browser.open.call_args.args[0].full_url, self.host + self.path)
+        changed = self.operation("succeeded", result={"backup_id": "different"})
+        self.respond(*self.ready, history, success, stale, success, changed)
+        with self.assertRaisesRegex(SystemExit, "receipt"):
+            smoke.management(self.browser, self.cookies, self.host, "offline")
+        self.respond(*self.ready, history, changed, stale, changed, changed)
+        with self.assertRaisesRegex(SystemExit, "receipt"):
+            smoke.management(self.browser, self.cookies, self.host, "offline")
 
 
 class FirstBootApt(unittest.TestCase):
@@ -682,6 +783,9 @@ class ImageInputs(unittest.TestCase):
             "browser_sign_in submit", "systemctl restart rpt-advanced-management.service",
             "browser_sign_in receipt", "systemctl stop rpt-advanced.service",
             "browser_sign_in offline", "systemctl stop rpt-advanced-management.service",
+            "systemctl is-active --quiet rpt-advanced-management.service",
+            "sudo mountpoint --quiet /mnt/rpt-advanced-backups &&",
+            'test "$proxy_status" = 403',
             "probe-leaf-chain.pem", "appliance-proxy-leaf-chain.pem", "/api/v1/health/",
         ):
             self.assertIn(step, smoke)
