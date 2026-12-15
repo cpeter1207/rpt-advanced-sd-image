@@ -2,6 +2,7 @@
   "controller": "rpt-advanced.service",
   "services": [
     {"unit": "rpt-advanced.service"},
+    {"unit": "rpt-advanced-management.service"},
     {"unit": "nginx.service"},
     {"unit": "rpt-advanced-accounts.service"}
   ],
@@ -12,7 +13,10 @@
   "wifi": {"recover": true, "cycle": true},
   "certificates": [
     {"name": "console", "path": "/etc/rpt-advanced/nginx/frontend.pem"},
-    {"name": "controller-api", "path": "/etc/rpt_advanced/image-credentials/server-leaf.pem"},
+    {"name": "controller-api", "path": "/etc/rpt_advanced/image-credentials/active/server-leaf.pem"},
+    {"name": "management-api", "path": "/etc/rpt_advanced/image-credentials/active/appliance-leaf.pem"},
+    {"name": "management-proxy", "path": "/etc/rpt_advanced/image-credentials/active/appliance-proxy-leaf.pem", "purpose": "sslclient"},
+    {"name": "management-probe", "path": "/etc/rpt_advanced/image-credentials/active/probe-leaf.pem", "purpose": "sslclient"},
     {"name": "console-proxy", "path": "/etc/rpt-advanced/nginx/management-client.pem", "purpose": "sslclient"},
     {"name": "operator-cli", "path": "/etc/rpt_advanced/cli/client.pem", "purpose": "sslclient"}
   ]

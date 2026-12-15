@@ -11,7 +11,15 @@ import urllib.request
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from inputs import COHORT, read_json, require, sha_ok, validate_release_manifest, fetch_verified
+from inputs import (
+    COHORT,
+    check_management_publisher,
+    fetch_verified,
+    read_json,
+    require,
+    sha_ok,
+    validate_release_manifest,
+)
 
 ASSET = "release-manifest.json"
 ROOT = Path(__file__).resolve().parents[1]
@@ -66,6 +74,7 @@ def combine(partials):
 
 
 def resolve(repositories, requested):
+    check_management_publisher(repositories)
     requested_repo = requested.get("repository")
     if requested:
         require(set(requested) == {"repository", "tag", "release_manifest", "manifest_sha256"}, "invalid release event")

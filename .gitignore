@@ -1,3 +1,4 @@
 /.output/
+/.work/
 /packages.json
 __pycache__/

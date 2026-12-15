@@ -56,7 +56,7 @@ def catalog(tag, released, raw_hash, raw_size, packed_size):
 
 def render(tag, checksums):
     assets = release_assets(tag)
-    matches = re.findall(rf"^([a-f0-9]{{64}})  {re.escape(NAME)}$", checksums, flags=re.M)
+    matches = re.findall(rf"^([a-f0-9]{{64}})  {re.escape(NAME)}$", checksums, flags=re.MULTILINE)
     if len(matches) != 1:
         raise ValueError("the release needs one exact image SHA-256")
     digest = matches[0]

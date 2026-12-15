@@ -6,10 +6,13 @@ import http.cookiejar
 import json
 import ssl
 import sys
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from html.parser import HTMLParser
 from pathlib import Path
+from uuid import UUID, uuid4
 
 
 class LoginForm(HTMLParser):
@@ -44,6 +47,121 @@ class RedirectTrace(urllib.request.HTTPRedirectHandler):
 
 
 
+def put(browser, url, body, headers):
+    """Only the dispatch timer's temporary ledger contention warrants a retry."""
+    payload = json.dumps(body).encode()
+    for attempt in range(6):
+        request = urllib.request.Request(url, method="PUT", data=payload, headers=headers)
+        try:
+            with browser.open(request, timeout=10) as response:
+                return response.status, json.load(response)
+        except urllib.error.HTTPError as error:
+            if error.code != 409 or attempt == 5 or json.load(error)["error"]["code"] != "busy":
+                raise
+            time.sleep(0.5)
+
+
+def expect_stale(browser, url, body, headers):
+    try:
+        put(browser, url, body, headers)
+    except urllib.error.HTTPError as error:
+        if error.code != 412 or json.load(error)["error"]["code"] != "stale":
+            raise
+    else:
+        raise SystemExit("Management accepted a stale write.")
+
+
+def management(browser, cookies, host, mode):
+    """Use the browser's real same-origin session, including with the controller stopped."""
+    mount = "/api/v1/management/"
+
+    def read(path, timeout=30):
+        if not path.startswith(mount):
+            raise SystemExit("Management discovery escaped its route.")
+        request = urllib.request.Request(host + path, headers={"Accept": "application/hal+json"})
+        with browser.open(request, timeout=timeout) as reply:
+            return json.load(reply)
+
+    # Type=exec can report active before the listener is accepting connections.
+    for _ in range(10):
+        try:
+            links = read(mount, 6)["_links"]
+            if read(links["rpt:health"]["href"], 6)["status"]["worker"]:
+                break
+        except urllib.error.HTTPError as error:
+            if error.code not in (502, 503, 504):
+                raise
+        time.sleep(1)
+    else:
+        raise SystemExit("Authenticated management and its job service did not become ready.")
+    if not read(links["describedby"]["href"])["paths"]:
+        raise SystemExit("Empty management OpenAPI contract.")
+    schedule_path = links["rpt:backup-schedule"]["href"]
+    schedule = read(schedule_path)
+    if schedule["configuration"]["enabled"]:
+        raise SystemExit("Backups must start with scheduling disabled.")
+    destination = read(links["rpt:backup-destination"]["href"])
+    if destination["configuration"]["kind"] != "local" or not destination["status"]["ready"]:
+        raise SystemExit("The local backup mount is unavailable.")
+    operations = links["rpt:operations"]["href"]
+    if not operations.startswith(mount):
+        raise SystemExit("Management operations escaped their route.")
+    saved = Path.home() / "smoke-backup"
+    result = Path.home() / "smoke-receipt"
+    token = next(cookie.value for cookie in cookies if cookie.name == "__Host-rpt-csrf")
+    body = {"configuration": {"submitted": True, "action": {"action": "create_backup"}}}
+    headers = {"Content-Type": "application/hal+json", "Origin": host}
+    create = {**headers, "If-None-Match": "*"}
+    if mode == "submit":
+        template = read(operations)["_links"]["rpt:request"]["href"]
+        path = template.replace("{request}", str(uuid4()))
+        if not path.startswith(operations):
+            raise SystemExit("Unexpected management operation template.")
+        try:
+            put(browser, host + path, body, create)
+        except urllib.error.HTTPError as error:
+            if error.code != 403:
+                raise
+        else:
+            raise SystemExit("Management accepted a submission without its CSRF token.")
+        create["X-CSRF-Token"] = token
+        for expected in (202, 200):
+            status, reply = put(browser, host + path, body, create)
+            if (status != expected or reply["_links"]["self"]["href"] != path or
+                    reply["configuration"] != body["configuration"] or
+                    (expected == 202 and reply["receipt"]["state"] != "queued")):
+                raise SystemExit("A backup submission did not return the admitted operation.")
+        expect_stale(browser, host + schedule_path, {"configuration": schedule["configuration"]},
+                     {**headers, "If-Match": '"stale"', "X-CSRF-Token": token})
+        if read(schedule_path) != schedule:
+            raise SystemExit("A stale write changed the backup schedule.")
+        saved.write_text(path, encoding="ascii")
+    elif mode in ("receipt", "offline"):
+        path = saved.read_text(encoding="ascii")
+        boot, request = path.removeprefix(operations).strip("/").split("/")
+        if path != f"{operations}{UUID(boot)}/{UUID(request)}/":
+            raise SystemExit("Invalid management receipt path.")
+        if read(operations)["boot_id"] == boot:
+            raise SystemExit("The management service did not restart.")
+        for _ in range(60):
+            receipt = read(path)["receipt"]
+            if receipt["state"] not in ("queued", "running"):
+                break
+            time.sleep(1)
+        if receipt["state"] != "succeeded" or not receipt["result"]["backup_id"]:
+            raise SystemExit("The admitted backup did not reconcile after restart.")
+        if mode == "receipt":
+            result.write_text(json.dumps(receipt), encoding="ascii")
+            return
+        create["X-CSRF-Token"] = token
+        expect_stale(browser, host + path, {"configuration": {"submitted": False}}, create)
+        if receipt != json.loads(result.read_text(encoding="ascii")) or read(path)["receipt"] != receipt:
+            raise SystemExit("The successful backup receipt changed.")
+        status, retry = put(browser, host + path, body, create)
+        if status != 200 or retry["_links"]["self"]["href"] != path or retry["receipt"] != receipt:
+            raise SystemExit("Offline replay did not return the same successful receipt.")
+
+
 def main():
     host = f"https://{sys.argv[1]}"
     password_path = Path(sys.argv[2])
@@ -53,11 +171,12 @@ def main():
         password_path.unlink()
     context = ssl.create_default_context(cafile="/etc/rpt_advanced/appliance-ca.pem")
     redirects = RedirectTrace()
+    cookies = http.cookiejar.CookieJar()
     browser = urllib.request.build_opener(
         redirects,
         urllib.request.ProxyHandler({}),
         urllib.request.HTTPSHandler(context=context),
-        urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()),
+        urllib.request.HTTPCookieProcessor(cookies),
     )
     with browser.open(host + "/oauth2/start?rd=%2F", timeout=30) as page:
         form = LoginForm()
@@ -78,6 +197,10 @@ def main():
             f"Linux sign-in stopped at {endpoint_name(destination)} (HTTP {status}). "
             f"Redirects: {', '.join(redirects.steps)}"
         )
+    mode = sys.argv[3]
+    management(browser, cookies, host, mode)
+    if mode == "offline":
+        return
     request = urllib.request.Request(host + "/api/v1/", headers={"Accept": "application/hal+json"})
     with browser.open(request, timeout=30) as reply:
         api = json.load(reply)

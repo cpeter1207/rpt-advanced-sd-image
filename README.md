@@ -6,20 +6,25 @@ This image combines Raspberry Pi OS Lite 64-bit with RPT Advanced, its web conso
 
 1. Download the compressed image and verify its SHA-256 against the release's SHA256SUMS.
 2. Write the image with Raspberry Pi Imager. In OS customization, choose the Pi's hostname, Linux username and a strong unique password. Configure Ethernet or Wi-Fi. You can optionally supply an SSH public key.
-3. Boot the Pi. The first enrolled user becomes the protected console owner. The first boot generates SSH host keys, appliance TLS and mTLS identities, a store encryption key, and a blank controller store.
+3. Boot the Pi. The first enrolled user becomes the protected console owner. The first boot generates SSH host keys, appliance TLS and mTLS identities, separate store and backup encryption keys, and a blank controller store.
 4. Use SSH or the local console to retrieve `/etc/rpt_advanced/appliance-ca.pem` from your Pi. Trust that CA in the client used to access its web console. Use `https://<hostname>.local/` and the Linux username and password to sign in. Keep the hostname stable after enrolment because the browser origin and OIDC issuer use it.
 5. Complete the console's first-port setup and add your radio and network registrations when ready.
 
 The image starts with an empty controller site and no active transmitter, network registration, mailbox, custom role, or shared login. Site credentials and device assignments originate on the running appliance. If you skipped Imager user customization, create the first ordinary user at the local console and restart.
 
-The watchdog timer is enabled on the image. It monitors the controller, nginx,
+Open **System Management** as the owner to manage backups, upgrades and service
+restarts. You can reach this section even when the controller is offline.
+Scheduled backups start disabled. Keep a separate recovery export and a copy
+of the backup archive off the appliance.
+
+The watchdog timer is enabled on the image. It monitors the controller, management, nginx,
 accounts, Wi-Fi, storage, and the appliance TLS certificates. Each Pi generates
 its own long-lived root on first boot. Trust that root once. A systemd timer checks
 daily and renews the issuing CA, console, and REST credentials at 90 days, before
-their 120-day validity ends. Renewing those certificates does not replace the
-trusted root, but briefly restarts the controller to load the new credentials.
+their 120-day validity ends. Renewal retains the trusted root and briefly restarts
+the running controller and management services to load the new credentials.
 The root signing key stays on its Pi and is readable only by root. View renewal
-activity with `journalctl -u rpt-advanced-image-renew.service` and watchdog activity with
+activity with `journalctl -u rpt-advanced-watchdog-renew.service` and watchdog activity with
 `journalctl -u rpt-advanced-watchdog.service`.
 
 ### Inbound services
@@ -39,7 +44,7 @@ The shipped media range matches the OS ephemeral port range. Firewalls on a rout
 
 ### Package upgrades
 
-The image preconfigures the signed USBRadioPlus `trixie` APT source alongside the Raspberry Pi OS sources. The project source uses its own archive key through `Signed-By`. After the network comes online on first boot, the image refreshes package indexes and installs available upgrades in the background. It keeps locally modified package configuration and leaves any reboot to the operator. A failed update retries every five minutes until both steps succeed. Follow progress with `journalctl -u rpt-advanced-image-apt.service`.
+The image preconfigures the signed USBRadioPlus `trixie` APT source alongside the Raspberry Pi OS sources. The project source uses its own archive key through `Signed-By`. After enrolment, initial activation and network startup, the image refreshes package indexes and installs available upgrades in the background. It keeps locally modified package configuration and leaves any reboot to the operator. A failed update retries every five minutes until both steps succeed. Follow progress with `journalctl -u rpt-advanced-image-apt.service`.
 
 For later updates, refresh the indexes before installing available upgrades.
 
@@ -49,6 +54,77 @@ sudo apt upgrade
 ```
 
 APT offers an upgrade when a newer package version is published in the signed archive and can install newly required dependencies from that archive. The image's `packages.json` records the exact project packages installed when the image was built. The image smoke check verifies that the archive offers every package recorded there. [Project package repository](https://cpeter1207.github.io/USBRadioPlus/)
+
+## Move an existing image to System Management
+
+Plan a maintenance window **before upgrading an older card**. Starting with
+controller `0.1.0~alpha30-1`, APT installs the management package and transfers
+ownership of `/usr/bin/rpt-advanced-store`. This can also happen during an older
+image's pending first-boot upgrade. The former controller restore command
+retires at this point. System Management remains disabled until you enrol the
+appliance. Cards that already received the packages can still be migrated.
+
+Use the local console and a trusted copy of the target image release's source
+tree. Keep its verified `packages.json` available on separate media. The new
+image's first-boot marker belongs only on fresh media. Never add it to an
+existing installation. These steps require a working sign-in, the original
+appliance CA signing key, a healthy active controller and a completed first-boot
+APT run. Resolve any outstanding edits or conflicting automatic upgrades first.
+
+1. From the source tree on the original Pi, run
+   `sudo python3 scripts/migrate_image.py checkpoint`. The local record covers
+   the package versions, helper owner, active revision, identity and key
+   fingerprints. Shut down immediately after the check succeeds.
+2. Make a complete offline copy of the card. Secure the original separately.
+   Keep only one copy online at a time because both cards have the same
+   device identity and keys.
+3. Boot the clone and run
+   `sudo python3 scripts/migrate_image.py migrate-clone --original-offline /absolute/path/to/packages.json`.
+   The script checks signed candidates, simulates the transaction and verifies
+   the cached packages before stopping services. A held, missing or changed
+   candidate blocks the switch. It reinstalls the selected versions on the
+   clone, keeps the appliance CA and store keys, and switches renewal to the
+   watchdog. It checks the active revision and both management authentication
+   boundaries after startup.
+4. Sign in again as the owner, open **System Management** and confirm the
+   expected station configuration. Keep the original offline until you accept
+   the migrated system and verify a new backup.
+
+For rollback, shut down and retain the clone separately. Boot the preserved
+original and run `sudo python3 scripts/migrate_image.py verify-rollback` from
+the same source tree. Check console sign-in and station operation. This
+restores the state at cloning time. Later changes on the clone stay on that
+card. If the original already contained the package pair, rollback returns to
+that pair with management disabled.
+
+### Replacement media
+
+On the enrolled appliance, use a private removable destination for a new
+encrypted recovery export. Run `sudo -v` before the pipeline and enter a
+strong passphrase of at least 12 bytes at the prompt. Keep the passphrase
+separately.
+
+```sh
+systemd-ask-password 'Recovery passphrase' | sudo -n rpt-advanced-management export /absolute/path/to/recovery.bin
+```
+
+On a fresh replacement image, customize the Linux account in Imager as
+usual. Before first boot, create an empty file named `rpt-advanced-recovery`
+in the root of the FAT boot partition. This pauses enrolment while you import
+keys. Keep the export off the boot partition. Boot the Pi, sign in locally,
+mount the private recovery medium and run `sudo -v` before the import. If the
+Pi has already enrolled, use fresh media.
+
+```sh
+systemd-ask-password 'Recovery passphrase' | sudo -n rpt-advanced-management import /absolute/path/to/recovery.bin
+```
+
+Only after a successful import, remove the empty marker with
+`sudo rm /boot/firmware/rpt-advanced-recovery` and restart to enrol with the
+recovered store identity and keys. Trust the new appliance CA and use
+**System Management** to restore
+the selected backup from its destination. The recovery export contains the
+keys needed to decrypt the backup. Keep both files available.
 
 ## Build and verify
 
@@ -62,9 +138,11 @@ bash scripts/smoke-image.sh .output/result/rpt-advanced-pi-arm64.img .output/smo
 
 Release package manifests contain a `packages` array of `package`, `version`, `architecture`, `url`, `sha256`, and `source`. Each source identifier indexes a `sources` object with the corresponding source archive's `url` and `sha256`. The installer validates every binary against the digest and its actual Debian control metadata. The console and watchdog packages come from public releases of `cpeter1207/rpt-advanced-web-console` and `cpeter1207/rpt-advanced-watchdog`.
 
+The management package and its corresponding source archive must come from the same tagged release of [cpeter1207/rpt-advanced-management-releases](https://github.com/cpeter1207/rpt-advanced-management-releases/releases). The image build verifies both downloads against the release manifest.
+
 Start image builds manually from the Raspberry Pi SD image workflow in GitHub Actions. Select **Publish** to release the verified image and update the download page. Pull requests run the input and script checks.
 
-The QEMU test boots a disposable copy with a generic AArch64 kernel. It verifies key-based SSH, the actual controller and browser sign-in services, the firewall, HTTPS bundle bytes, unauthenticated API rejection, a PAM-authenticated HAL request, and the active watchdog timer. It refreshes the signed APT indexes and simulates a project package upgrade. A service-specific APT stub exercises first-boot retry and completion while keeping the VM's test packages at their image versions. The generic kernel and temporary login are confined to the VM copy. The distributed Pi image retains its original Pi firmware. Raspberry Pi firmware and radio hardware still require a physical device for acceptance testing.
+The QEMU test boots a disposable copy with a generic AArch64 kernel. It verifies key-based SSH, controller and browser sign-in services, the firewall, HTTPS bundle bytes, unauthenticated API rejection, a PAM-authenticated HAL request, and the active watchdog timer. It checks management access, backup receipts across restarts and credential renewal. It refreshes the signed APT indexes, checks the selected package hashes and simulates a project package upgrade. A service-specific APT stub exercises first-boot retry and completion while keeping the VM's test packages at their image versions. The generic kernel and temporary login are confined to the VM copy. The distributed Pi image retains its original Pi firmware. Raspberry Pi firmware and radio hardware still require a physical device for acceptance testing.
 
 The verified compressed image, checksum, and release-specific Imager catalog stay in GitHub Releases. GitHub Pages serves the download index and a stable copy of the catalog for the newest published image.
 
