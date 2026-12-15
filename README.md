@@ -142,6 +142,8 @@ The management package and its corresponding source archive must come from the s
 
 Start image builds manually from the Raspberry Pi SD image workflow in GitHub Actions. Select **Publish** to release the verified image and update the download page. Pull requests run the input and script checks.
 
+If the release is available but the page failed to deploy, select **Only refresh the download page** on `main`. Leave **Publish** off and the package manifest blank. This verifies the latest released Imager catalog against its checksums and republishes the index. It never builds an image or creates a release. Each deployment selects its own attempt’s artifact so earlier uploads can be retained.
+
 The QEMU test boots a disposable copy with a generic AArch64 kernel. It verifies key-based SSH, controller and browser sign-in services, the firewall, HTTPS bundle bytes, unauthenticated API rejection, a PAM-authenticated HAL request, and the active watchdog timer. It checks management access, backup receipts across restarts and credential renewal. It refreshes the signed APT indexes, checks the selected package hashes and simulates a project package upgrade. A service-specific APT stub exercises first-boot retry and completion while keeping the VM's test packages at their image versions. The generic kernel and temporary login are confined to the VM copy. The distributed Pi image retains its original Pi firmware. Raspberry Pi firmware and radio hardware still require a physical device for acceptance testing.
 
 The verified compressed image, checksum, and release-specific Imager catalog stay in GitHub Releases. GitHub Pages serves the download index and a stable copy of the catalog for the newest published image.
