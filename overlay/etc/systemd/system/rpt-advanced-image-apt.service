@@ -2,7 +2,10 @@
 [Unit]
 Description=Install available package updates on first boot
 Wants=network-online.target
-After=network-online.target
+After=network-online.target rpt-advanced-image-activate.service
+ConditionPathExists=/etc/rpt_advanced/image-provisioned
+ConditionPathExists=/etc/rpt-advanced-management/enabled
+ConditionPathExists=/var/lib/rpt-advanced/image-activated
 StartLimitIntervalSec=0
 
 [Service]

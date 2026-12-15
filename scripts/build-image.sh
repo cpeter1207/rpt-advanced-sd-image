@@ -82,17 +82,18 @@ in_image() {
 [[ $(in_image dpkg --print-architecture) == arm64 ]]
 grep -q '^VERSION_CODENAME=trixie$' "$target/etc/os-release"
 in_image apt-get update
-in_image sh -ec '
+in_image sh -eu <<'SH'
     apt-get install -y --no-install-recommends \
         /run/rpt-image-packages/*.deb \
         nginx nftables openssh-server avahi-daemon network-manager openssl sudo \
+        nfs-common cifs-utils fuse3 rclone \
         python3-serial ca-certificates curl
     for login in rpt-console-proxy rpt-advanced-dex rpt-advanced-oauth; do
         if ! getent passwd "$login" >/dev/null; then
             useradd --system --user-group --no-create-home --shell /usr/sbin/nologin "$login"
         fi
     done
-'
+SH
 
 sudo cp -a -- "$repo/overlay/." "$target/"
 sudo install -o root -g root -m 0644 "$repo/inputs/watchdog.json" \
@@ -112,6 +113,11 @@ in_image /usr/local/bin/oauth2-proxy --version >/dev/null
 sudo sed -i 's/^user www-data;$/user rpt-console-proxy;/' "$target/etc/nginx/nginx.conf"
 sudo grep -x 'user rpt-console-proxy;' "$target/etc/nginx/nginx.conf" >/dev/null
 sudo ln -sf /usr/share/rpt-advanced/nginx/controller-http.conf "$target/etc/nginx/conf.d/rpt-advanced-http.conf"
+sudo ln -sf /usr/share/rpt-advanced-management/nginx/http.conf "$target/etc/nginx/conf.d/rpt-advanced-management-http.conf"
+in_image test -f /usr/libexec/rpt-advanced-watchdog/pki.py
+in_image test -x /usr/bin/rpt-advanced-management
+in_image test -x /usr/bin/rpt-advanced-store
+[[ $(in_image dpkg-query -S /usr/bin/rpt-advanced-store) == 'rpt-advanced-management: /usr/bin/rpt-advanced-store' ]]
 sudo rm -f -- "$target/etc/nginx/sites-enabled/default"
 sudo rm -f -- "$target/etc/ssh/sshd_not_to_be_run"
 sudo systemctl --root="$target" enable \
@@ -119,14 +125,17 @@ sudo systemctl --root="$target" enable \
     rpt-advanced-image-provision.service rpt-advanced-image-activate.service \
     rpt-advanced.service rpt-advanced-accounts.service nginx.service \
     rpt-advanced-dex.service rpt-advanced-oauth.service rpt-advanced-watchdog.timer \
-    rpt-advanced-image-renew.timer rpt-advanced-image-apt.timer
+    rpt-advanced-watchdog-renew.timer rpt-advanced-image-apt.timer \
+    rpt-advanced-management.service rpt-advanced-management-job.socket \
+    rpt-advanced-management-tick.timer rpt-advanced-management-destination.service \
+    rpt-advanced-management-finish.service
 
 sudo install -d -m 0755 "$target/usr/local/share/doc/rpt-advanced-image"
 sudo install -m 0644 "$repo/COPYING" "$target/usr/local/share/doc/rpt-advanced-image/COPYING"
 sudo install -m 0644 "$repo/notices/"*.txt "$target/usr/local/share/doc/rpt-advanced-image/"
 sudo install -m 0644 "$manifest" "$target/usr/local/share/doc/rpt-advanced-image/packages.json"
 sudo install -m 0644 "$repo/inputs/upstream.json" "$target/usr/local/share/doc/rpt-advanced-image/upstream.json"
-in_image dpkg-query -W -f='${binary:Package}\t${Version}\t${source:Package}\t${source:Version}\n' >"$build/debian-package-inventory.tsv"
+in_image dpkg-query -W -f="\${binary:Package}\t\${Version}\t\${source:Package}\t\${source:Version}\n" >"$build/debian-package-inventory.tsv"
 python3 - "$manifest" "$build/debian-package-inventory.tsv" <<'PY'
 import json
 import sys
@@ -166,12 +175,15 @@ if [[ -n "$first_user" ]]; then
         exit 1
     fi
 fi
-for generated in rpt_advanced.service.json accounts.env image-credentials appliance-ca.pem image-provisioned; do
+for generated in rpt_advanced.service.json accounts.env image-credentials appliance-ca.pem image-provisioned image-identity.json recovered-store; do
     if sudo test -e "$target/etc/rpt_advanced/$generated"; then
         printf 'Image unexpectedly contains generated appliance material: %s\n' "$generated" >&2
         exit 1
     fi
 done
+sudo test ! -e "$target/etc/rpt-advanced-management/enabled"
+sudo install -d -m 0700 "$target/etc/rpt-advanced-management"
+sudo install -m 0600 /dev/null "$target/etc/rpt-advanced-management/first-boot"
 sudo rm -f -- "$target/etc/ssh/"ssh_host_* "$target/var/lib/systemd/random-seed"
 sudo truncate -s 0 "$target/etc/machine-id"
 sudo sync

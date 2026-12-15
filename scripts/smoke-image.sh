@@ -3,7 +3,10 @@
 set -Eeuo pipefail
 
 stage='prepare disposable guest'
-trap 'status=$?; printf "Smoke test failed during %s (line %s, exit %s).\\n" "$stage" "$LINENO" "$status" >&2' ERR
+smoke_error() {
+    printf 'Smoke test failed during %s (line %s, exit %s).\n' "$stage" "$2" "$1" >&2
+}
+trap 'smoke_error "$?" "$LINENO"' ERR
 
 if [[ $# != 2 || $(uname -m) != aarch64 ]]; then
     echo 'Usage on an ARM64 Linux builder: bash scripts/smoke-image.sh IMAGE LOG_DIR' >&2
@@ -61,7 +64,9 @@ mapfile -t archive_packages <"$work/project-package-names"
 in_vm apt-cache madison "${archive_packages[@]}" >"$work/project-apt-versions"
 cat "$work/project-apt-versions" >>"$logs/smoke-apt.log"
 python3 -B "$repo/scripts/inputs.py" verify-apt "$manifest" "$work/project-apt-versions"
-in_vm apt-get --simulate install "${archive_packages[@]}" >>"$logs/smoke-apt.log" 2>&1
+sudo install -m 0644 "$repo/scripts/inputs.py" "$root/run/rpt-verify.py"
+in_vm python3 -I /run/rpt-verify.py verify-signed /usr/local/share/doc/rpt-advanced-image/packages.json
+in_vm apt-get --simulate --no-remove install "${archive_packages[@]}" >>"$logs/smoke-apt.log" 2>&1
 
 stage='install generic kernel into disposable guest'
 in_vm apt-get install -y --no-install-recommends linux-image-arm64 >"$logs/smoke-kernel.log" 2>&1
@@ -79,7 +84,7 @@ sudo install -o "$(id -u)" -g "$(id -g)" -m 0600 "$initrd" "$work/initrd.img"
 
 stage='prepare the disposable first-boot APT fixture'
 # Keep the release package versions pinned while testing the first-boot unit.
-sudo systemctl --root="$root" is-enabled rpt-advanced-image-apt.timer >"$logs/smoke-first-boot-apt.log"
+sudo systemctl --root="$root" is-enabled rpt-advanced-image-apt.timer | tee "$logs/smoke-first-boot-apt.log"
 apt_state=/var/lib/rpt-advanced-image-apt
 sudo test ! -e "$root$apt_state/complete"
 sudo install -d -m 0755 "$root$apt_state"
@@ -150,26 +155,54 @@ for _ in {1..72}; do
 done
 
 stage='verify controller, services, timers, and firewall'
-"${remote[@]}" 'set -eu
+"${remote[@]}" 'sh -seu' >"$logs/smoke-services.log" <<'SH'
     sudo test -f /var/lib/rpt-advanced/image-activated
-    systemctl is-active --quiet ssh.service &&
-    systemctl is-active --quiet nginx.service &&
-    systemctl is-active --quiet nftables.service &&
-    systemctl is-active --quiet rpt-advanced.service &&
-    systemctl is-active --quiet rpt-advanced-accounts.service &&
-    systemctl is-active --quiet rpt-advanced-dex.service &&
-    systemctl is-active --quiet rpt-advanced-oauth.service &&
+    sudo test -f /etc/rpt-advanced-management/enabled
+    sudo test ! -e /etc/rpt-advanced-management/first-boot
+    for unit in ssh.service nginx.service nftables.service rpt-advanced.service \
+        rpt-advanced-accounts.service rpt-advanced-dex.service rpt-advanced-oauth.service \
+        rpt-advanced-management.service rpt-advanced-management-job.socket \
+        rpt-advanced-management-tick.timer rpt-advanced-watchdog-renew.timer; do
+        systemctl is-active --quiet "$unit"
+    done
+    sudo test -S /run/rpt-advanced-accounts/management.sock
+    sudo mountpoint --quiet /mnt/rpt-advanced-backups
     sudo nft list chain inet rpt_advanced_image input
     sudo nft list chain inet rpt_advanced_oidc require_console_proxy
-    dpkg-query -W rpt-advanced rpt-advanced-cli rpt-advanced-console rpt-advanced-watchdog
+    dpkg-query -W rpt-advanced rpt-advanced-cli rpt-advanced-console rpt-advanced-watchdog rpt-advanced-management
     systemctl is-enabled rpt-advanced-watchdog.timer
     systemctl is-active rpt-advanced-watchdog.timer
-    systemctl is-enabled rpt-advanced-image-renew.timer
-    systemctl is-active rpt-advanced-image-renew.timer
+    systemctl is-enabled rpt-advanced-watchdog-renew.timer
     sudo python3 -I /usr/libexec/rpt-advanced-watchdog/watchdog.py --check-only
-    sudo rpt-advanced-cli get rpt:health' >"$logs/smoke-services.log"
+    sudo rpt-advanced-cli get rpt:health
+SH
 
 echo 'PASS: first-boot enrollment, controller service, local API health, and watchdog.'
+stage='verify separate management and controller identities'
+"${remote[@]}" 'sudo sh -seu' <<'SH'
+cd /etc/rpt_advanced/image-credentials/active
+request() {
+    curl --silent --max-time 10 --noproxy '*' --output /dev/null --write-out '%{http_code}' \
+        --cacert ../ca.pem --header 'Accept: application/hal+json' "$@"
+}
+probe() {
+    request --cert probe-leaf-chain.pem --key probe-leaf.key --resolve localhost:8443:127.0.0.1 "$@"
+}
+test "$(probe https://localhost:8443/api/v1/health/)" = 200
+test "$(probe https://localhost:8443/api/v1/)" = 403
+test "$(probe -X PUT -H 'Content-Type: application/hal+json' https://localhost:8443/api/v1/health/)" = 403
+management() {
+    request --resolve management.rpt-advanced.invalid:8445:127.0.0.1 --header 'Host: localhost:8445' \
+        https://management.rpt-advanced.invalid:8445/api/v1/management/ "$@"
+}
+# The authorized proxy still needs a valid browser principal. Other TLS
+# identities must get no HTTP response from this listener.
+test "$(management --cert appliance-proxy-leaf-chain.pem --key appliance-proxy-leaf.key)" = 403
+test "$(management)" = 000
+for leaf in probe-leaf operator-leaf proxy-leaf; do
+    test "$(management --cert "$leaf-chain.pem" --key "$leaf.key")" = 000
+done
+SH
 stage='verify first-boot APT scheduling, retry, and completion'
 "${remote[@]}" 'sudo sh -se' >>"$logs/smoke-first-boot-apt.log" 2>&1 <<'SH'
 state=/var/lib/rpt-advanced-image-apt
@@ -214,25 +247,47 @@ api_status=$(curl --silent --show-error --output /dev/null --write-out '%{http_c
     --cacert "$work/appliance-ca.pem" --connect-to "$domain:443:127.0.0.1:10443" \
     "https://$domain/api/v1/")
 [[ "$api_status" == 401 ]]
+api_status=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
+    --cacert "$work/appliance-ca.pem" --connect-to "$domain:443:127.0.0.1:10443" \
+    "https://$domain/api/v1/management/")
+[[ "$api_status" == 401 ]]
 
 stage='verify browser PAM login and authenticated API'
 browser_sign_in() {
     "${remote[@]}" "install -m 0600 /dev/stdin /home/rpt-smoke/smoke-password" <"$work/password" || return
-    "${remote[@]}" "python3 -I - $domain /home/rpt-smoke/smoke-password" <"$repo/scripts/smoke-login.py"
+    "${remote[@]}" "python3 -I - $domain /home/rpt-smoke/smoke-password ${1:-check}" <"$repo/scripts/smoke-login.py"
 }
-browser_sign_in
+browser_sign_in submit
+stage='verify receipt recovery and independent appliance discovery'
+"${remote[@]}" 'sudo systemctl restart rpt-advanced-management.service'
+browser_sign_in receipt
+"${remote[@]}" 'sudo systemctl stop rpt-advanced.service'
+browser_sign_in offline
+"${remote[@]}" 'sudo sh -se' <<'SH'
+test "$(systemctl is-active rpt-advanced.service)" = inactive
+systemctl start rpt-advanced.service
+for attempt in $(seq 1 30); do
+    if rpt-advanced-cli get rpt:health >/dev/null 2>&1; then break; fi
+    sleep 1
+done
+before=$(systemctl show rpt-advanced.service -p InvocationID --value)
+systemctl stop rpt-advanced-management.service
+rpt-advanced-cli get rpt:health >/dev/null
+test "$(systemctl show rpt-advanced.service -p InvocationID --value)" = "$before"
+systemctl start rpt-advanced-management.service
+SH
 
 stage='verify scheduled and forced certificate renewal'
 # Exercise renewal on the disposable guest, trusting the original root.
 "${remote[@]}" 'sudo sh -se' <<'SH'
 cd /etc/rpt_advanced/image-credentials
 old=$(readlink active)
-store_before=$(sha256sum rpt-advanced.aead.image-key-1)
-systemctl start rpt-advanced-image-renew.service
+store_before=$(sha256sum rpt-advanced.aead.image-key-1 rpt-advanced.backup-key)
+systemctl start rpt-advanced-watchdog-renew.service
 test "$(readlink active)" = "$old"
-python3 -I /usr/local/libexec/rpt-advanced-image/provision.py renew --force
+python3 -I /usr/libexec/rpt-advanced-watchdog/pki.py renew --force
 test "$(readlink active)" != "$old"
-test "$(sha256sum rpt-advanced.aead.image-key-1)" = "$store_before"
+test "$(sha256sum rpt-advanced.aead.image-key-1 rpt-advanced.backup-key)" = "$store_before"
 test ! -e "$old"
 # Type=simple may return from restart before the controller opens the REST listener.
 for attempt in $(seq 1 30); do

@@ -6,10 +6,13 @@ import http.cookiejar
 import json
 import ssl
 import sys
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from html.parser import HTMLParser
 from pathlib import Path
+from uuid import UUID, uuid4
 
 
 class LoginForm(HTMLParser):
@@ -44,6 +47,68 @@ class RedirectTrace(urllib.request.HTTPRedirectHandler):
 
 
 
+def management(browser, cookies, host, mode):
+    """Use the browser's real same-origin session, including with the controller stopped."""
+    mount = "/api/v1/management/"
+
+    def read(path):
+        if not path.startswith(mount):
+            raise SystemExit("Management discovery escaped its route.")
+        request = urllib.request.Request(host + path, headers={"Accept": "application/hal+json"})
+        with browser.open(request, timeout=30) as reply:
+            return json.load(reply)
+
+    links = read(mount)["_links"]
+    if not read(links["rpt:health"]["href"])["status"]["worker"]:
+        raise SystemExit("Management job service is unavailable.")
+    if not read(links["describedby"]["href"])["paths"]:
+        raise SystemExit("Empty management OpenAPI contract.")
+    if read(links["rpt:backup-schedule"]["href"])["configuration"]["enabled"]:
+        raise SystemExit("Backups must start with scheduling disabled.")
+    destination = read(links["rpt:backup-destination"]["href"])
+    if destination["configuration"]["kind"] != "local" or not destination["status"]["ready"]:
+        raise SystemExit("The local backup mount is unavailable.")
+    operations = links["rpt:operations"]["href"]
+    saved = Path.home() / "smoke-backup"
+    if mode == "submit":
+        template = read(operations)["_links"]["rpt:request"]["href"]
+        path = template.replace("{request}", str(uuid4()))
+        if not path.startswith(operations):
+            raise SystemExit("Unexpected management operation template.")
+        token = next(cookie.value for cookie in cookies if cookie.name == "__Host-rpt-csrf")
+        body = json.dumps({"configuration": {"submitted": True, "action": {"action": "create_backup"}}})
+        headers = {"Content-Type": "application/hal+json", "If-None-Match": "*", "Origin": host}
+
+        def put():
+            request = urllib.request.Request(host + path, method="PUT", data=body.encode(), headers=headers)
+            with browser.open(request, timeout=30) as response:
+                return response.status, json.load(response)["_links"]["self"]["href"]
+
+        try:
+            put()
+        except urllib.error.HTTPError as error:
+            if error.code != 403:
+                raise
+        else:
+            raise SystemExit("Management accepted a submission without its CSRF token.")
+        headers["X-CSRF-Token"] = token
+        if put() != (202, path) or put() != (200, path):
+            raise SystemExit("A repeated backup submission did not return the admitted operation.")
+        saved.write_text(path, encoding="ascii")
+    elif mode in ("receipt", "offline"):
+        path = saved.read_text(encoding="ascii")
+        boot, request = path.removeprefix(operations).strip("/").split("/")
+        if path != f"{operations}{UUID(boot)}/{UUID(request)}/":
+            raise SystemExit("Invalid management receipt path.")
+        for _ in range(60):
+            receipt = read(path)["receipt"]["state"]
+            if receipt not in ("queued", "running"):
+                break
+            time.sleep(1)
+        if receipt != "succeeded":
+            raise SystemExit("The admitted backup did not reconcile after restart.")
+
+
 def main():
     host = f"https://{sys.argv[1]}"
     password_path = Path(sys.argv[2])
@@ -53,11 +118,12 @@ def main():
         password_path.unlink()
     context = ssl.create_default_context(cafile="/etc/rpt_advanced/appliance-ca.pem")
     redirects = RedirectTrace()
+    cookies = http.cookiejar.CookieJar()
     browser = urllib.request.build_opener(
         redirects,
         urllib.request.ProxyHandler({}),
         urllib.request.HTTPSHandler(context=context),
-        urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()),
+        urllib.request.HTTPCookieProcessor(cookies),
     )
     with browser.open(host + "/oauth2/start?rd=%2F", timeout=30) as page:
         form = LoginForm()
@@ -78,6 +144,10 @@ def main():
             f"Linux sign-in stopped at {endpoint_name(destination)} (HTTP {status}). "
             f"Redirects: {', '.join(redirects.steps)}"
         )
+    mode = sys.argv[3]
+    management(browser, cookies, host, mode)
+    if mode == "offline":
+        return
     request = urllib.request.Request(host + "/api/v1/", headers={"Accept": "application/hal+json"})
     with browser.open(request, timeout=30) as reply:
         api = json.load(reply)

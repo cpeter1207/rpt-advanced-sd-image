@@ -5,25 +5,46 @@
 import argparse
 import hashlib
 import json
+import os
 import re
 import subprocess
+from email import message_from_string
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from urllib.parse import quote, urlsplit
 
 UPSTREAM = Path(__file__).resolve().parents[1] / "inputs/upstream.json"
+MANAGEMENT = "rpt-advanced-management"
+MINIMUM = {
+    "rpt-advanced": "0.1.0~alpha30-1",
+    "rpt-advanced-cli": "0.1.0~alpha30-1",
+    "librptadv-product3": "0.1.0~alpha30-1",
+    "librptadvschedule1": "0.1.0~alpha3-1",
+    MANAGEMENT: "0.1.0~alpha1-1",
+    "rpt-advanced-watchdog": "0.1.0~alpha2-1",
+    "rpt-advanced-console": "0.1.0~alpha7",
+}
 COHORT = {
     "rpt-advanced": "arm64",
+    MANAGEMENT: "arm64",
+    "librptadv-product3": "arm64",
+    "librptadvschedule1": "arm64",
     "rpt-advanced-console": "all",
     "rpt-advanced-cli": "arm64",
     "rpt-advanced-defaults": "all",
     "rpt-advanced-watchdog": "all",
 }
 PUBLIC_RELEASES = {
+    # Select the vetted public publisher together with inputs/components.json.
+    # The private development repository is never a public release source.
+    MANAGEMENT: None,
     "rpt-advanced-console": "https://github.com/cpeter1207/rpt-advanced-web-console/releases/download/",
     "rpt-advanced-defaults": "https://github.com/cpeter1207/rpt-advanced-defaults/releases/download/",
     "rpt-advanced-watchdog": "https://github.com/cpeter1207/rpt-advanced-watchdog/releases/download/",
 }
 APT_INDEX = "https://cpeter1207.github.io/USBRadioPlus trixie/main arm64 Packages"
+PROJECT_SOURCE = "https://cpeter1207.github.io/USBRadioPlus"
+PROJECT_KEY_SHA256 = "fff1f25bf2581b260671c38c09907f4a7ad335a7113fc0cadf65ca091d775240"
 
 
 def require(condition, message):
@@ -50,6 +71,22 @@ def https(url):
 
 def sha_ok(value):
     return isinstance(value, str) and re.fullmatch("[a-f0-9]{64}", value)
+
+
+def check_management_publisher(repositories):
+    prefix = PUBLIC_RELEASES[MANAGEMENT]
+    require(prefix in {f"https://github.com/{repo}/releases/download/" for repo in repositories},
+            "management public release publisher has not been approved")
+
+
+def check_cohort(versions):
+    """The first helper handoff requires matching controller, CLI and Product."""
+    for name, floor in MINIMUM.items():
+        require(subprocess.run(["dpkg", "--compare-versions", versions[name], "ge", floor],
+                               check=False).returncode == 0,
+                f"{name} is older than the management cohort")
+    for name in ("rpt-advanced-cli", "librptadv-product3"):
+        require(versions[name] == versions["rpt-advanced"], f"{name} must match rpt-advanced")
 
 
 def validate_release_manifest(path, *, component=None):
@@ -104,8 +141,18 @@ def validate_release_manifest(path, *, component=None):
         if release_url:
             require(item["url"].startswith(release_url), "package asset does not belong to the release")
         if name in PUBLIC_RELEASES:
-            require(item["url"].startswith(PUBLIC_RELEASES[name]),
+            prefix = PUBLIC_RELEASES[name]
+            require(prefix, f"{name} has no approved public release publisher")
+            require(item["url"].startswith(prefix),
                     f"{name} must come from its public release repository")
+        if name == MANAGEMENT:
+            source = sources[item["source"]]["url"]
+            base = item["url"].rsplit("/", 1)[0]
+            require(re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9.]+)?",
+                                 base.removeprefix(PUBLIC_RELEASES[name])) and
+                    source.rsplit("/", 1)[0] == base and
+                    re.fullmatch(r"[a-zA-Z0-9+._~-]+\.tar\.(?:gz|xz)", source.rsplit("/", 1)[1]),
+                    "management source release must match the public package release")
         asset = Path(urlsplit(item["url"]).path).name
         require(re.fullmatch(r"[A-Za-z0-9+._~-]+\.deb", asset), f"invalid asset name: {name}")
         require(asset not in assets, f"duplicate asset name: {asset}")
@@ -114,6 +161,7 @@ def validate_release_manifest(path, *, component=None):
     if not component:
         for name, architecture in COHORT.items():
             require(names.get(name) == architecture, f"missing required {architecture} package: {name}")
+        check_cohort({item["package"]: item["version"] for item in packages})
     return manifest
 
 
@@ -127,6 +175,10 @@ def verify_archive_versions(packages, listing):
     missing = []
     for item in packages:
         name, installed = item["package"], item["version"]
+        if name in MINIMUM:
+            if installed not in indexed.get(name, ()):
+                missing.append(f"{name} (= {installed})")
+            continue
         if not any(
             subprocess.run(
                 ["dpkg", "--compare-versions", version, "ge", installed],
@@ -136,6 +188,51 @@ def verify_archive_versions(packages, listing):
         ):
             missing.append(f"{name} (at least {installed})")
     require(not missing, "signed project APT archive is missing " + ", ".join(missing))
+
+
+def verify_signed_selection(packages, index, candidates, holds):
+    """Require the exact release bytes in the signed, architecture-specific index."""
+    held = {name.partition(":")[0] for name in holds}
+    signed = set()
+    for record in index.split("\n\n"):
+        fields = message_from_string(record)
+        signed.add(tuple(fields.get(key) for key in ("Package", "Version", "Architecture", "SHA256")))
+    for item in packages:
+        name = item["package"]
+        require(name not in held, f"held cohort package: {name}")
+        require(candidates.get(name) == item["version"], f"wrong or missing candidate: {name}")
+        key = (name, item["version"], item["architecture"], item["sha256"])
+        require(key in signed, f"wrong signed package identity: {name}")
+
+
+def signed_candidates(manifest):
+    """Use the same read-only preflight for native smoke and the old-image migration."""
+    def output(*args):
+        return subprocess.check_output(args, text=True, env=dict(os.environ, LC_ALL="C"))
+
+    source = Path("/etc/apt/sources.list.d/usbradioplus.sources")
+    key = Path("/usr/share/keyrings/usbradioplus-archive-keyring.asc")
+    require(dict(message_from_string(source.read_text(encoding="ascii"))) == {
+        "Types": "deb", "URIs": PROJECT_SOURCE, "Suites": "trixie", "Components": "main",
+        "Architectures": "arm64", "Signed-By": str(key),
+    } and hashlib.sha256(key.read_bytes()).hexdigest() == PROJECT_KEY_SHA256,
+            "unexpected project source or signing key")
+    uri = PROJECT_SOURCE + "/dists/trixie/main/binary-arm64/Packages"
+    listing = output("apt-get", "indextargets", "--format", "$(URI) $(FILENAME) $(TRUSTED)",
+                     "Identifier: Packages")
+    paths = [fields[1] for line in listing.splitlines() if len(fields := line.split()) == 3
+             and fields[0] == uri and fields[2] == "yes"]
+    require(len(paths) == 1, "missing or ambiguous signed project index")
+    index = output("/usr/lib/apt/apt-helper", "cat-file", paths[0])
+    packages = [item for item in manifest["packages"] if item["package"] in MINIMUM]
+    candidates = {}
+    for name in MINIMUM:
+        policy = output("apt-cache", "policy", name)
+        match = re.search(r"^  Candidate: (\S+)$", policy, re.MULTILINE)
+        if match:
+            candidates[name] = match[1]
+    verify_signed_selection(packages, index, candidates, output("apt-mark", "showhold").splitlines())
+    return [f"{item['package']}={item['version']}" for item in packages]
 
 
 def fetch_verified(url, sha256, target):
@@ -162,6 +259,11 @@ def fetch_packages(manifest, directory):
     directory.mkdir(exist_ok=False)
     for item in manifest["packages"]:
         name = item["package"]
+        if name == MANAGEMENT:
+            # A private or missing source archive must also block distribution.
+            source = manifest["sources"][item["source"]]
+            with TemporaryDirectory() as work:
+                fetch_verified(source["url"], source["sha256"], Path(work) / "source")
         target = directory / Path(urlsplit(item["url"]).path).name
         fetch_verified(item["url"], item["sha256"], target)
         for field in ("package", "version", "architecture"):
@@ -174,7 +276,7 @@ def fetch_packages(manifest, directory):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "command", choices=["validate", "packages", "package-names", "verify-apt", "upstream", "value"]
+        "command", choices=["validate", "packages", "package-names", "verify-apt", "verify-signed", "upstream", "value"]
     )
     parser.add_argument("input")
     parser.add_argument("output", nargs="?")
@@ -190,6 +292,8 @@ def main():
     elif args.command == "verify-apt":
         manifest = validate_release_manifest(Path(args.input))
         verify_archive_versions(manifest["packages"], Path(args.output).read_text(encoding="utf-8"))
+    elif args.command == "verify-signed":
+        signed_candidates(validate_release_manifest(Path(args.input)))
     else:
         selected = read_json(UPSTREAM)[args.input]
         if args.command == "upstream":

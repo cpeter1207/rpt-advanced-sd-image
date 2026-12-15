@@ -5,7 +5,13 @@ Wants=network-online.target
 # The account is available before cloud-final, which runs after multi-user.target.
 After=network-online.target cloud-config.service userconfig.service
 Before=rpt-advanced.service rpt-advanced-accounts.service nginx.service rpt-advanced-dex.service rpt-advanced-oauth.service
+Before=rpt-advanced-management.service rpt-advanced-management-offline.service
+Before=rpt-advanced-management-destination.service rpt-advanced-management-finish.service
+Before=rpt-advanced-watchdog-renew.service rpt-advanced-image-apt.service
+RequiresMountsFor=/boot/firmware
+ConditionPathExists=!/boot/firmware/rpt-advanced-recovery
 ConditionPathExists=!/etc/rpt_advanced/image-provisioned
+ConditionPathExists=/etc/rpt-advanced-management/first-boot
 
 [Service]
 Type=oneshot
