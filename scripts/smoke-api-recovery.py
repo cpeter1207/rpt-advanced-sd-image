@@ -6,6 +6,7 @@ import http.client
 import json
 import ssl
 import subprocess
+import sys
 import time
 from contextlib import closing
 from pathlib import Path
@@ -51,6 +52,16 @@ def get(path):
         if response.status != 200:
             raise RuntimeError(f"Discovery failed with HTTP {response.status}")
         return json.load(response), response.headers
+
+
+def station_offline():
+    """The independent listener must answer without returning cached station data."""
+    for path in ("/api/v1/health/", "/api/v1/status/snapshot/?site=true", "/api/v1/operations/"):
+        with closing(connect()) as conn:
+            conn.request("GET", path, headers={"Accept": "application/hal+json"})
+            reply = conn.getresponse()
+            if reply.status != 503 or reply.read(1):
+                raise RuntimeError(f"Expected an empty 503 for {path} while the station was stopped")
 
 
 def records():
@@ -110,4 +121,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] == ["--station-offline"]:
+        station_offline()
+    elif len(sys.argv) == 1:
+        main()
+    else:
+        raise SystemExit("Usage: smoke-api-recovery.py [--station-offline]")

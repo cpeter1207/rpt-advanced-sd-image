@@ -325,7 +325,9 @@ if (state["historical_activation"] != "confirmed"
     raise SystemExit("Reload did not publish and activate a fresh revision.")
 ' "$prior"
 stage='verify independent discovery, stale write rejection and receipt replay with the controller stopped'
+api_id=$("${remote[@]}" 'systemctl show rpt-advanced-api.service -p InvocationID --value')
 "${remote[@]}" 'sudo systemctl stop rpt-advanced.service'
+"${remote[@]}" 'sudo python3 -EsB /opt/rpt-image-smoke/smoke-api-recovery.py --station-offline'
 browser_sign_in offline
 "${remote[@]}" 'sudo sh -se' <<'SH'
 test "$(systemctl is-active rpt-advanced.service)" = inactive
@@ -340,6 +342,7 @@ rpt-advanced-cli get rpt:health >/dev/null
 test "$(systemctl show rpt-advanced.service -p InvocationID --value)" = "$before"
 systemctl start rpt-advanced-management.service
 SH
+test "$api_id" = "$("${remote[@]}" 'systemctl show rpt-advanced-api.service -p InvocationID --value')"
 
 stage='verify scheduled and forced certificate renewal'
 # Exercise renewal on the disposable guest, trusting the original root.

@@ -59,6 +59,23 @@ class ApiRecovery(unittest.TestCase):
         smoke = (ROOT / "scripts/smoke-image.sh").read_text()
         self.assertIn('sudo python3 -EsB /opt/rpt-image-smoke/smoke-api-recovery.py', smoke)
         self.assertIn('scripts/smoke_status.py', smoke)
+        stopped = smoke.split("sudo systemctl stop rpt-advanced.service", 1)[1].split(
+            "systemctl start rpt-advanced.service", 1)[0]
+        self.assertIn("smoke-api-recovery.py --station-offline", stopped)
+
+    def test_stopped_station_refuses_fresh_reads_without_serving_old_state(self):
+        with patch.object(recovery, "connect") as connect:
+            response = connect.return_value.getresponse.return_value
+            response.status = 503
+            response.read.return_value = b""
+            recovery.station_offline()
+            paths = [call.args[1] for call in connect.return_value.request.call_args_list]
+            self.assertEqual(paths, ["/api/v1/health/", "/api/v1/status/snapshot/?site=true", "/api/v1/operations/"])
+            for status, body in [(200, b"{}"), (502, b""), (503, b'{"active_revision":"old"}'),
+                                 (503, b'{"snapshot_id":"old"}'), (503, b'{"requests":[]}')]:
+                response.status, response.read.return_value = status, body
+                with self.subTest(status=status, body=body), self.assertRaises(RuntimeError):
+                    recovery.station_offline()
 
     def test_delegated_subscription_requires_a_close_or_eof_before_the_deadline(self):
         update = b"\x81\x02{}"
