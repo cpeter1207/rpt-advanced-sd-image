@@ -11,6 +11,8 @@ from contextlib import closing
 from pathlib import Path
 from uuid import uuid4
 
+from smoke_status import snapshot
+
 API = "rpt-advanced-api.service"
 STATION = "rpt-advanced.service"
 LEDGER = Path("/var/lib/rpt-advanced/configuration/operations.json")
@@ -49,41 +51,6 @@ def get(path):
         if response.status != 200:
             raise RuntimeError(f"Discovery failed with HTTP {response.status}")
         return json.load(response), response.headers
-
-
-def snapshot_frame(reader):
-    def read(size):
-        data = reader.read(size)
-        if len(data) != size:
-            raise RuntimeError("Incomplete status frame")
-        return data
-
-    opcode, length = read(2)
-    if opcode != 0x81 or length >= 128:
-        raise RuntimeError("Expected a complete server text frame")
-    if length in (126, 127):
-        length = int.from_bytes(read(2 if length == 126 else 8))
-    if not 0 < length <= 4 * 1024 * 1024 + 4096:
-        raise RuntimeError("Invalid status frame length")
-    data = json.loads(read(length))
-    if data["type"] != "snapshot" or data["seq"] != "1" or not data["boot_id"]:
-        raise RuntimeError("Status did not start with a fresh snapshot")
-    return data["boot_id"]
-
-
-def snapshot(conn):
-    conn.connect()
-    conn.sock.sendall(
-        b"GET /api/v1/status/stream/?site=true HTTP/1.1\r\nHost: localhost:8443\r\n"
-        b"Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n"
-        b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: rptadv.status.v1\r\n\r\n"
-    )
-    with conn.sock.makefile("rb") as reader:
-        if b" 101 " not in reader.readline(8192):
-            raise RuntimeError("Status subscription refused")
-        if http.client.parse_headers(reader).get("Sec-WebSocket-Protocol") != "rptadv.status.v1":
-            raise RuntimeError("Status protocol not negotiated")
-        return snapshot_frame(reader)
 
 
 def records():
@@ -125,8 +92,7 @@ def main():
         "submitted": True, "action": {"action": "reload_configuration"},
         "desired_etag": etag, "working_fingerprint": storage["working_fingerprint"],
     }}
-    with closing(connect()) as subscriber, closing(connect()) as submit:
-        boot = snapshot(subscriber)
+    with snapshot(connect()) as (boot, _), closing(connect()) as submit:
         submit.request("PUT", href, body=json.dumps(body), headers={
             "If-None-Match": "*", "Content-Type": "application/hal+json", "Accept": "application/hal+json",
         })
@@ -136,9 +102,8 @@ def main():
     wait_for(lambda: invocation(API) not in ("", api))
     wait_for(recovered)
     receipt = cli("operation", "wait", href)["receipt"]
-    with closing(connect()) as subscriber:
-        resumed = snapshot(subscriber)
-    verify(records(), request, receipt["state"], cli("get", "rpt:health")["status"], before, boot, resumed)
+    with snapshot(connect()) as (resumed, _):
+        verify(records(), request, receipt["state"], cli("get", "rpt:health")["status"], before, boot, resumed)
     if invocation(STATION) != station:
         raise RuntimeError("Station invocation changed during API recovery")
     print("Recovered one original receipt and a fresh status snapshot on the same station")

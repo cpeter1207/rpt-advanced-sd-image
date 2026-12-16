@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Exercise the disposable appliance's real Dex, PAM and console session."""
 
+import http.client
 import http.cookiejar
 import json
 import ssl
@@ -14,6 +15,8 @@ import urllib.request
 from html.parser import HTMLParser
 from pathlib import Path
 from uuid import UUID, uuid4
+
+from smoke_status import STREAM, snapshot, wait_closed
 
 
 class LoginForm(HTMLParser):
@@ -163,7 +166,14 @@ def management(browser, cookies, host, mode):
             raise SystemExit("Offline replay did not return the same successful receipt.")
 
 
-def accounts_interruption(browser, host):
+def browser_status(host, cookies, context):
+    request = urllib.request.Request(host + STREAM, headers={"Origin": host})
+    cookies.add_cookie_header(request)
+    conn = http.client.HTTPSConnection(urllib.parse.urlsplit(host).netloc, context=context, timeout=15)
+    return snapshot(conn, dict(request.header_items()))
+
+
+def accounts_interruption(browser, host, cookies, context):
     """Use the same authenticated browser before, during and after account loss."""
     request = urllib.request.Request(host + "/api/v1/health/", headers={"Accept": "application/hal+json"})
 
@@ -172,21 +182,26 @@ def accounts_interruption(browser, host):
             return UUID(json.load(reply)["status"]["active_revision"])
 
     before = revision()
-    try:
-        subprocess.run(["sudo", "systemctl", "stop", "rpt-advanced-accounts.service"], check=True)
+    with browser_status(host, cookies, context) as (boot, reader):
         try:
-            revision()
-        except urllib.error.HTTPError as error:
-            if error.code not in (401, 403, 503) or str(before).encode() in error.read():
-                raise
-        else:
-            raise SystemExit("An existing browser session retained access during account loss.")
-    finally:
-        subprocess.run(["sudo", "systemctl", "start", "rpt-advanced-accounts.service"], check=True)
+            subprocess.run(["sudo", "systemctl", "stop", "rpt-advanced-accounts.service"], check=True)
+            wait_closed(reader)
+            try:
+                revision()
+            except urllib.error.HTTPError as error:
+                if error.code not in (401, 403, 503) or str(before).encode() in error.read():
+                    raise
+            else:
+                raise SystemExit("An existing browser session retained access during account loss.")
+        finally:
+            subprocess.run(["sudo", "systemctl", "start", "rpt-advanced-accounts.service"], check=True)
     for _ in range(20):
         try:
             if revision() != before:
                 raise SystemExit("The station revision changed during account restart.")
+            with browser_status(host, cookies, context) as (resumed, _):
+                if resumed != boot:
+                    raise SystemExit("The station boot changed during account restart.")
             return
         except urllib.error.HTTPError as error:
             if error.code != 503:
@@ -240,7 +255,7 @@ def main():
     if "rpt:access-users" not in api.get("_links", {}):
         raise SystemExit("The signed-in Linux owner did not receive its controller authority.")
     if mode == "accounts":
-        accounts_interruption(browser, host)
+        accounts_interruption(browser, host, cookies, context)
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from contextlib import nullcontext
 from email import message_from_string
 from io import BytesIO
 from itertools import cycle
@@ -17,6 +18,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
+
+import smoke_status
 
 import inputs
 from inputs import validate_release_manifest, verify_archive_versions
@@ -50,10 +53,48 @@ recovery_spec.loader.exec_module(recovery)
 
 
 class ApiRecovery(unittest.TestCase):
+    host_url = "https://fixture.local"
+
     def test_actual_image_harness_runs_the_disposable_guest_check(self):
         smoke = (ROOT / "scripts/smoke-image.sh").read_text()
-        self.assertIn('sudo python3 -I -', smoke)
-        self.assertIn('scripts/smoke-api-recovery.py', smoke)
+        self.assertIn('sudo python3 -EsB /opt/rpt-image-smoke/smoke-api-recovery.py', smoke)
+        self.assertIn('scripts/smoke_status.py', smoke)
+
+    def test_delegated_subscription_requires_a_close_or_eof_before_the_deadline(self):
+        update = b"\x81\x02{}"
+        for termination in (b"", b"\x88\x02\x03\xe8"):
+            smoke_status.wait_closed(BytesIO(update + termination))
+        with self.assertRaises(TimeoutError):
+            smoke_status.wait_closed(BytesIO(update + update), seconds=0)
+        for invalid in (b"\x81", b"\x81\x02x", b"\x81\x80", b"\x88\x01x"):
+            with self.subTest(invalid=invalid), self.assertRaises(RuntimeError):
+                smoke_status.wait_closed(BytesIO(invalid))
+
+    def test_account_loss_retires_the_stream_and_reconnects_to_the_original_boot(self):
+        revision = "12222222-1111-4111-8111-111111111111"
+
+        def health():
+            return BytesIO(json.dumps({"status": {"active_revision": revision}}).encode())
+
+        for restored in ("first", "other"):
+            with (
+                self.subTest(restored=restored),
+                patch.object(smoke, "browser_status") as status,
+                patch.object(smoke.subprocess, "run") as run,
+                patch.object(smoke.time, "sleep"),
+            ):
+                reader = BytesIO(b"\x88\x00")
+                status.side_effect = [nullcontext(("first", reader)), nullcontext((restored, BytesIO()))]
+                browser = Mock()
+                unavailable = HTTPError(self.host_url, 503, "Offline", {}, BytesIO(b"{}"))
+                browser.open.side_effect = [health(), unavailable, unavailable, health()]
+                if restored == "first":
+                    smoke.accounts_interruption(browser, self.host_url, None, None)
+                else:
+                    with self.assertRaisesRegex(SystemExit, "boot"):
+                        smoke.accounts_interruption(browser, self.host_url, None, None)
+                self.assertEqual(reader.tell(), 2)
+                self.assertEqual([call.args[0][2] for call in run.call_args_list], ["stop", "start"])
 
     def test_recovery_fails_on_replay_wrong_revision_or_changed_boot(self):
         row = {"request": "original", "phase": "completed"}
@@ -72,20 +113,21 @@ class ApiRecovery(unittest.TestCase):
             ([row], "completed", dict(state, active_revision="old", desired_revision="old"), "boot"),
             ([row], "completed", state, "restarted"),
         ]:
-            with self.subTest(records=records, phase=phase, health=health, boot=boot):
-                with self.assertRaises(RuntimeError):
-                    recovery.verify(records, "original", phase, health, "old", "boot", boot)
+            with (
+                self.subTest(records=records, phase=phase, health=health, boot=boot),
+                self.assertRaises(RuntimeError),
+            ):
+                recovery.verify(records, "original", phase, health, "old", "boot", boot)
 
     def test_reconnect_requires_a_first_snapshot_and_bounded_server_frame(self):
         data = json.dumps({"type": "snapshot", "seq": "1", "boot_id": "station"}).encode()
         for width, marker in [(0, len(data)), (2, 126), (8, 127)]:
             payload = bytes([129, marker]) + (len(data).to_bytes(width) if width else b"") + data
-            self.assertEqual(recovery.snapshot_frame(BytesIO(payload)), "station")
+            self.assertEqual(smoke_status.snapshot_frame(BytesIO(payload)), "station")
         for payload in [b"", bytes([129, 128]), bytes([1, 0]), bytes([129, 127]) + (8 << 20).to_bytes(8),
                         bytes([129, len(data)]) + data[:-2], bytes([129, len(data)]) + data.replace(b'"1"', b'"2"')]:
-            with self.subTest(payload=payload):
-                with self.assertRaises(RuntimeError):
-                    recovery.snapshot_frame(BytesIO(payload))
+            with self.subTest(payload=payload), self.assertRaises(RuntimeError):
+                smoke_status.snapshot_frame(BytesIO(payload))
 
 
 class ManagementSmoke(unittest.TestCase):
@@ -270,6 +312,7 @@ class FirstBootApt(unittest.TestCase):
 
     def test_enrolled_checkpoint_protects_history_archive_key_and_recovery(self):
         import fcntl
+
         import migrate_image as migration
 
         with tempfile.TemporaryDirectory() as directory:
@@ -307,9 +350,8 @@ class FirstBootApt(unittest.TestCase):
                 for folder in (ledger, jobs):
                     with (folder / "worker.lock").open("rb") as lock:
                         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        with self.assertRaisesRegex(ValueError, "busy"):
-                            with migration.management_lease():
-                                self.fail("accepted competing lease")
+                        with self.assertRaisesRegex(ValueError, "busy"), migration.management_lease():
+                            self.fail("accepted competing lease")
                 with migration.management_lease():
                     migration.verify_original(checkpoint)
                 (jobs / "restore.json").touch()
@@ -615,7 +657,7 @@ class ImagerCatalog(unittest.TestCase):
         for counts, success in [([0, 0, 1], True), ([0]*6, False), ([2]*6, False)]:
             with self.subTest(counts=counts):
                 result = subprocess.run(
-                    ["bash", "-c", fixture + code], text=True, timeout=5,
+                    ["bash", "-c", fixture + code], text=True, timeout=5, check=False,
                     input="".join(f"{count}\n" for count in counts),
                 )
                 self.assertEqual(result.returncode == 0, success)

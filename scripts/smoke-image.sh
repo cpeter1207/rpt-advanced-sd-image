@@ -114,6 +114,10 @@ else
     sudo install -o 1000 -g 1000 -m 0600 "$work/operator.pub" "$root/home/rpt-smoke/.ssh/authorized_keys"
 fi
 unset password_hash
+# Install only into the disposable copy. Both probes import the same frame reader.
+sudo install -d -m 0755 "$root/opt/rpt-image-smoke"
+sudo install -m 0644 "$repo/scripts/smoke-login.py" "$repo/scripts/smoke-api-recovery.py" \
+    "$repo/scripts/smoke_status.py" "$root/opt/rpt-image-smoke/"
 printf '%s\n' 'rpt-smoke ALL=(ALL) NOPASSWD: ALL' | sudo tee "$root/etc/sudoers.d/99-rpt-image-smoke" >/dev/null
 sudo chmod 0440 "$root/etc/sudoers.d/99-rpt-image-smoke"
 printf '%s\n' rpt-image-smoke | sudo tee "$root/etc/hostname" >/dev/null
@@ -281,14 +285,14 @@ api_status=$(curl --silent --show-error --output /dev/null --write-out '%{http_c
 stage='verify browser PAM login and authenticated API'
 browser_sign_in() {
     "${remote[@]}" "install -m 0600 /dev/stdin /home/rpt-smoke/smoke-password" <"$work/password" || return
-    "${remote[@]}" "python3 -I - $domain /home/rpt-smoke/smoke-password ${1:-check}" <"$repo/scripts/smoke-login.py"
+    "${remote[@]}" "python3 -EsB /opt/rpt-image-smoke/smoke-login.py $domain /home/rpt-smoke/smoke-password ${1:-check}"
 }
 browser_sign_in submit
 stage='verify the admitted backup receipt across a management restart'
 "${remote[@]}" 'sudo systemctl restart rpt-advanced-management.service'
 browser_sign_in receipt
 stage='recover a submitted station reload after the API loses its response'
-"${remote[@]}" 'sudo python3 -I -' <"$repo/scripts/smoke-api-recovery.py"
+"${remote[@]}" 'sudo python3 -EsB /opt/rpt-image-smoke/smoke-api-recovery.py'
 stage='verify the current browser loses authority while accounts is stopped'
 station_id=$("${remote[@]}" 'systemctl show rpt-advanced.service -p InvocationID --value')
 api_id=$("${remote[@]}" 'systemctl show rpt-advanced-api.service -p InvocationID --value')
