@@ -44,6 +44,50 @@ smoke = importlib.util.module_from_spec(smoke_spec)
 smoke_spec.loader.exec_module(smoke)
 
 
+recovery_spec = importlib.util.spec_from_file_location("api_recovery", ROOT / "scripts/smoke-api-recovery.py")
+recovery = importlib.util.module_from_spec(recovery_spec)
+recovery_spec.loader.exec_module(recovery)
+
+
+class ApiRecovery(unittest.TestCase):
+    def test_actual_image_harness_runs_the_disposable_guest_check(self):
+        smoke = (ROOT / "scripts/smoke-image.sh").read_text()
+        self.assertIn('sudo python3 -I -', smoke)
+        self.assertIn('scripts/smoke-api-recovery.py', smoke)
+
+    def test_recovery_fails_on_replay_wrong_revision_or_changed_boot(self):
+        row = {"request": "original", "phase": "completed"}
+        state = {"historical_activation": "confirmed", "active_revision": "new", "desired_revision": "new"}
+        recovery.verify([row], "original", "completed", state, "old", "boot", "boot")
+        for records, phase, health, boot in [
+            ([], "completed", state, "boot"),
+            ([row, row], "completed", state, "boot"),
+            ([dict(row, request="other")], "completed", state, "boot"),
+            ([dict(row, phase="running")], "completed", state, "boot"),
+            ([row], "failed", state, "boot"),
+            ([row], "completed", dict(state, desired_revision="different"), "boot"),
+            ([row], "completed", dict(state, historical_activation="pending"), "boot"),
+            ([row], "completed", dict(state, historical_activation="failed"), "boot"),
+            ([row], "completed", dict(state, active_revision=None, desired_revision=None), "boot"),
+            ([row], "completed", dict(state, active_revision="old", desired_revision="old"), "boot"),
+            ([row], "completed", state, "restarted"),
+        ]:
+            with self.subTest(records=records, phase=phase, health=health, boot=boot):
+                with self.assertRaises(RuntimeError):
+                    recovery.verify(records, "original", phase, health, "old", "boot", boot)
+
+    def test_reconnect_requires_a_first_snapshot_and_bounded_server_frame(self):
+        data = json.dumps({"type": "snapshot", "seq": "1", "boot_id": "station"}).encode()
+        for width, marker in [(0, len(data)), (2, 126), (8, 127)]:
+            payload = bytes([129, marker]) + (len(data).to_bytes(width) if width else b"") + data
+            self.assertEqual(recovery.snapshot_frame(BytesIO(payload)), "station")
+        for payload in [b"", bytes([129, 128]), bytes([1, 0]), bytes([129, 127]) + (8 << 20).to_bytes(8),
+                        bytes([129, len(data)]) + data[:-2], bytes([129, len(data)]) + data.replace(b'"1"', b'"2"')]:
+            with self.subTest(payload=payload):
+                with self.assertRaises(RuntimeError):
+                    recovery.snapshot_frame(BytesIO(payload))
+
+
 class ManagementSmoke(unittest.TestCase):
     host = "https://fixture.local"
     root = "/api/v1/management/"
@@ -987,6 +1031,8 @@ class ImageInputs(unittest.TestCase):
         self.assertIn("browser_sign_in offline", unavailable)
         self.assertIn("systemctl reload rpt-advanced.service", unavailable)
         self.assertIn('state["active_revision"] != state["desired_revision"]', smoke)
+        self.assertIn('state["historical_activation"] != "confirmed"', smoke)
+        self.assertNotIn('state["ready"]', smoke)
         login = (ROOT / "scripts/smoke-login.py").read_text()
         for step in ('"stop", "rpt-advanced-accounts.service"', '"start", "rpt-advanced-accounts.service"',
                      "error.code not in (401, 403, 503)"):

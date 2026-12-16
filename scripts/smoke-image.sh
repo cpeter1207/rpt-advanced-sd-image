@@ -287,6 +287,8 @@ browser_sign_in submit
 stage='verify the admitted backup receipt across a management restart'
 "${remote[@]}" 'sudo systemctl restart rpt-advanced-management.service'
 browser_sign_in receipt
+stage='recover a submitted station reload after the API loses its response'
+"${remote[@]}" 'sudo python3 -I -' <"$repo/scripts/smoke-api-recovery.py"
 stage='verify the current browser loses authority while accounts is stopped'
 station_id=$("${remote[@]}" 'systemctl show rpt-advanced.service -p InvocationID --value')
 api_id=$("${remote[@]}" 'systemctl show rpt-advanced-api.service -p InvocationID --value')
@@ -313,7 +315,8 @@ test "$api_id" != "$("${remote[@]}" 'systemctl show rpt-advanced-api.service -p 
 "${remote[@]}" "sudo rpt-advanced-cli get rpt:health" | python3 -c '
 import json, sys, uuid
 state = json.load(sys.stdin)["status"]
-if (not state["ready"] or str(uuid.UUID(state["active_revision"])) == sys.argv[1]
+if (state["historical_activation"] != "confirmed"
+        or str(uuid.UUID(state["active_revision"])) == sys.argv[1]
         or state["active_revision"] != state["desired_revision"]):
     raise SystemExit("Reload did not publish and activate a fresh revision.")
 ' "$prior"
