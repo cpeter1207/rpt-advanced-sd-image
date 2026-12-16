@@ -1,14 +1,17 @@
 #!/usr/bin/python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Stage the first management install on a clone and verify the preserved original."""
+"""Stage the external API on an enrolled clone and verify the preserved original."""
 
 import argparse
+import fcntl
 import hashlib
 import importlib.util
 import json
 import os
+import stat
 import subprocess
 import time
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from uuid import UUID
 
@@ -25,10 +28,19 @@ run = image.run
 CHECKPOINT = Path("/var/lib/rpt-advanced-image-apt/pre-management.json")
 NGINX = Path("/etc/nginx/sites-enabled/rpt-advanced.conf")
 HTTP = Path("/etc/nginx/conf.d/rpt-advanced-management-http.conf")
+HTTP_TARGET = Path("/usr/share/rpt-advanced-management/nginx/http.conf")
+LEDGER = Path("/var/lib/rpt-advanced-management")
+JOBS = Path("/var/lib/rpt-advanced-management-jobs")
+ADMISSION = (
+    "rpt-advanced-management-tick.timer",
+    "rpt-advanced-management.service",
+    "rpt-advanced-management-job.socket",
+)
 WATCHDOG = Path("/etc/rpt-advanced-watchdog/watchdog.json")
 SERVICES = ("rpt-advanced.service", "rpt-advanced-accounts.service", "nginx.service")
 SIGN_IN = ("rpt-advanced-dex.service", "rpt-advanced-oauth.service")
 UNITS = (
+    "rpt-advanced-api.service",
     "rpt-advanced-management.service",
     "rpt-advanced-management-job.socket",
     "rpt-advanced-management-tick.timer",
@@ -102,19 +114,68 @@ def active_revision():
     raise ValueError("cannot verify active revision")
 
 
+def checkpoint_path():
+    # Retain any earlier checkpoint made before management was enabled.
+    if (image.MANAGEMENT / "enabled").is_file():
+        return CHECKPOINT.with_name("pre-api.json")
+    return CHECKPOINT
+
+
+@contextmanager
+def management_lease():
+    """Use the same nonblocking writer locks as the listener and root jobs."""
+    with ExitStack() as stack:
+        for root in (LEDGER, JOBS):
+            fd = os.open(root / "worker.lock", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            stack.callback(os.close, fd)
+            require(stat.S_ISREG(os.fstat(fd).st_mode), "invalid management lock")
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise ValueError("management busy") from error
+        yield
+
+
+def management_state():
+    require(HTTP.is_symlink() and HTTP.readlink() == HTTP_TARGET, "unexpected management ingress")
+    require(not (JOBS / "restore.json").exists(), "pending restore recovery")
+    terminal = {"succeeded", "failed", "indeterminate"}
+    job = JOBS / "job.json"
+    if job.exists():
+        require(read_json(job)["receipt"]["state"] in terminal, "unfinished management job")
+    ledger = LEDGER / "ledger.json"
+    require(stat.S_ISREG(ledger.lstat().st_mode), "invalid management ledger")
+    data = ledger.read_bytes()
+    entries = json.loads(data, object_pairs_hook=inputs.unique_object)["entries"]
+    require(isinstance(entries, list) and all(
+        row["receipt"]["state"] in terminal | {"draft"} for row in entries
+    ), "unfinished management operation")
+    backup = image.CREDENTIALS / image.BACKUP_KEY
+    image.check_key(backup)
+    return {
+        "ledger": hashlib.sha256(data).hexdigest(),
+        "backup_key": hashlib.sha256(backup.read_bytes()).hexdigest(),
+    }
+
+
 def snapshot():
     """Only non-secret fingerprints go into the original media checkpoint."""
     require(
         CHECKPOINT.with_name("complete").is_file()
         and (image.CONFIG / "image-provisioned").is_file()
-        and not (image.MANAGEMENT / "first-boot").exists()
-        and not (image.MANAGEMENT / "enabled").exists(),
-        "requires an enrolled pre-management image",
+        and not (image.MANAGEMENT / "first-boot").exists(),
+        "requires an enrolled image",
     )
+    require(not (image.CONFIG / "external-api").exists(), "external API already selected")
+    require(not (image.CREDENTIALS / "rotation.json").exists(), "certificate rotation pending")
     # Existing images can take the paired packages through APT without
     # enrolling management. Record that exact state on the rollback card.
     owner = helper()
-    packages = set(inputs.MINIMUM)
+    extra = {}
+    if (image.MANAGEMENT / "enabled").is_file():
+        require(owner == inputs.MANAGEMENT, "unexpected management package owner")
+        extra["management"] = management_state()
+    packages = set(inputs.MINIMUM).difference(inputs.API_PACKAGES)
     if owner != inputs.MANAGEMENT:
         packages.remove(inputs.MANAGEMENT)
     service = read_json(image.SERVICE)
@@ -135,6 +196,7 @@ def snapshot():
         "ca": ca_digest(),
         "helper_owner": owner,
         "versions": versions(packages),
+        **extra,
     }
 
 
@@ -155,17 +217,13 @@ def configure(identity, service, nginx, accounts, watchdog):
         "inconsistent image identity",
     )
     clients = service["clients"]
-    reserved = [
-        row
-        for row in clients
-        if row.get("identity") == image.PROBE["identity"]
-        or row.get("leaf_certificate") == image.PROBE["leaf_certificate"]
-    ]
+    if image.PROBE not in clients:
+        clients = [*clients, image.PROBE]
     require(
-        not reserved or reserved == [image.PROBE], "probe certificate identity conflict"
+        len(clients) == len(image.CLIENTS) and all(row in clients for row in image.CLIENTS),
+        "unexpected image client or certificate role",
     )
-    if not reserved:
-        service = {**service, "clients": [*clients, image.PROBE]}
+    service = {**service, "clients": clients, "refresh_client_pins": True}
     setting = "RPT_ADVANCED_MANAGEMENT_ISSUER="
     current = [
         line for line in accounts.splitlines() if line.strip().startswith(setting)
@@ -180,6 +238,7 @@ def configure(identity, service, nginx, accounts, watchdog):
         nginx = nginx.replace(controller, controller + "\n    " + management)
     settings = read_json(ROOT / "inputs/watchdog.json")
     units = {item["unit"]: item for item in watchdog.get("services", [])}
+    units.setdefault("rpt-advanced-api.service", {"unit": "rpt-advanced-api.service"})
     units.setdefault(
         "rpt-advanced-management.service", {"unit": "rpt-advanced-management.service"}
     )
@@ -296,8 +355,9 @@ def verify_activation(host, expected):
 
 
 def migrate(manifest):
-    checkpoint = read_json(CHECKPOINT)
+    checkpoint = read_json(checkpoint_path())
     verify_original(checkpoint)
+    enrolled = "management" in checkpoint
     accounts = image.CONFIG / "accounts.env"
     service, site, env, watch = configure(
         checkpoint["identity"],
@@ -306,53 +366,68 @@ def migrate(manifest):
         accounts.read_text(encoding="utf-8"),
         read_json(WATCHDOG),
     )
-    require(not HTTP.exists() and not HTTP.is_symlink(), "existing management ingress")
-    for unit in (*SERVICES, *SIGN_IN):
+    if not enrolled:
+        require(not HTTP.exists() and not HTTP.is_symlink(), "existing management ingress")
+    paused = SERVICES + (ADMISSION if enrolled else ())
+    for unit in (*paused, *SIGN_IN):
         run("systemctl", "is-active", "--quiet", unit)
     pins = stage(manifest)
-    # APT maintainer scripts must not restart a partially migrated listener.
-    run("systemctl", "disable", "--now", "rpt-advanced-image-renew.timer")
-    renewal = run(
-        "systemctl",
-        "show",
-        "--property=ActiveState",
-        "--value",
-        "rpt-advanced-image-renew.service",
-        capture_output=True,
-        text=True,
-    )
-    require(renewal.stdout.strip() == "inactive", "old certificate renewal is not idle")
-    run(
-        "systemctl",
-        "stop",
-        "rpt-advanced-watchdog.timer",
-        "rpt-advanced-watchdog.service",
-    )
-    run("systemctl", "mask", "--runtime", "--now", *SERVICES)
-    verify_original(checkpoint, stopped=True)
-    require(inputs.signed_candidates(manifest) == pins, "cohort changed during staging")
-    verify_cache(manifest["packages"])
-    run(*APT, "--no-download", "install", *pins)
+    # Recheck under both leases after downloads. Never interrupt an active job.
+    with management_lease() if enrolled else nullcontext():
+        verify_original(checkpoint)
+        if enrolled:
+            renewal = "rpt-advanced-watchdog-renew"
+            run("systemctl", "stop", renewal + ".timer")
+        else:
+            renewal = "rpt-advanced-image-renew"
+            run("systemctl", "disable", "--now", renewal + ".timer")
+        status = run(
+            "systemctl", "show", "--property=ActiveState", "--value",
+            renewal + ".service", capture_output=True, text=True,
+        )
+        require(status.stdout.strip() == "inactive", "certificate renewal is not idle")
+        run("systemctl", "stop", "rpt-advanced-watchdog.timer", "rpt-advanced-watchdog.service")
+        # APT maintainer scripts must not restart a partially migrated listener.
+        run("systemctl", "mask", "--runtime", "--now", *paused)
+        verify_original(checkpoint, stopped=True)
+        require(inputs.signed_candidates(manifest) == pins, "cohort changed during staging")
+        verify_cache(manifest["packages"])
+        run(*APT, "--no-download", "install", *pins)
+        if enrolled:
+            require(management_state() == checkpoint["management"], "management state changed")
     helper(inputs.MANAGEMENT)
     require(
         sorted(versions(inputs.MINIMUM)) == sorted(pins),
         "installed cohort differs from release",
     )
+    image.select_api_owner()
     run("/usr/bin/python3", "-I", image.WATCHDOG, "bootstrap")
     require(ca_digest() == checkpoint["ca"], "appliance CA changed during migration")
     require(key_digests() == checkpoint["keys"], "store keys changed during migration")
-    image.install_keys(None)
+    if not enrolled:
+        image.install_keys(None)
     image.worker_credentials()
     image.controller_credentials(sorted(checkpoint["keys"]))
+    for unit in ("rpt-advanced", "rpt-advanced-api"):
+        ordering = Path(f"{unit}.service.d/image-order.conf")
+        image.write(
+            image.SYSTEMD / ordering,
+            (ROOT / "overlay/etc/systemd/system" / ordering).read_bytes(),
+            0o644,
+        )
     image.put_json(image.SERVICE, service, mode=0o640, group="rpt-advanced")
     image.write(accounts, env)
     image.write(NGINX, site, 0o644)
-    HTTP.symlink_to("/usr/share/rpt-advanced-management/nginx/http.conf")
+    if not enrolled:
+        HTTP.symlink_to(HTTP_TARGET)
     image.put_json(WATCHDOG, watch)
     image.write(INSTALLED, PROVISION.read_bytes(), 0o755)
     run("nginx", "-t")
-    image.write(image.MANAGEMENT / "enabled", "")
-    run("systemctl", "unmask", "--runtime", *SERVICES)
+    if enrolled:
+        require(management_state() == checkpoint["management"], "management state changed")
+    else:
+        image.write(image.MANAGEMENT / "enabled", "")
+    run("systemctl", "unmask", "--runtime", *paused)
     run("systemctl", "daemon-reload")
     run("systemctl", "enable", *UNITS)
     # Stopping nginx stops its OAuth dependent. Starting nginx alone does
@@ -363,6 +438,7 @@ def migrate(manifest):
     for unit in (
         *SERVICES,
         *SIGN_IN,
+        "rpt-advanced-api.service",
         "rpt-advanced-management.service",
         "rpt-advanced-management-job.socket",
         "rpt-advanced-management-tick.timer",
@@ -385,14 +461,16 @@ def main():
     require(os.geteuid() == 0, "local root access required")
     os.umask(0o077)
     os.environ.update(LC_ALL="C", DEBIAN_FRONTEND="noninteractive")
+    record = checkpoint_path()
     if args.action == "checkpoint":
-        require(not CHECKPOINT.exists(), "original checkpoint already exists")
-        image.put_json(CHECKPOINT, {**snapshot(), "active_revision": active_revision()})
+        require(not record.exists(), "original checkpoint already exists")
+        with management_lease() if record != CHECKPOINT else nullcontext():
+            image.put_json(record, {**snapshot(), "active_revision": active_revision()})
         print(
             "Power down and preserve this card offline. Run migrate-clone on a copy only."
         )
     elif args.action == "verify-rollback":
-        verify_original(read_json(CHECKPOINT))
+        verify_original(read_json(record))
         print("Verified the original package, trust, store and active revision.")
     else:
         migrate(inputs.validate_release_manifest(args.manifest))
@@ -401,7 +479,7 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (ValueError, KeyError, OSError, subprocess.SubprocessError) as error:
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as error:
         raise SystemExit(
             f"Migration stopped. Retain the clone and boot the preserved original. {error}"
         ) from error

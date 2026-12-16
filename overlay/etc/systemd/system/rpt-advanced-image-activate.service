@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 [Unit]
 Description=Activate the initial RPT Advanced site
-After=rpt-advanced-image-provision.service rpt-advanced.service
+Wants=rpt-advanced-api.service
+After=rpt-advanced-image-provision.service rpt-advanced.service rpt-advanced-api.service
 Requires=rpt-advanced.service
 ConditionPathExists=/etc/rpt_advanced/image-provisioned
 ConditionPathExists=!/var/lib/rpt-advanced/image-activated

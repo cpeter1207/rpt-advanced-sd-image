@@ -17,15 +17,27 @@ restarts. You can reach this section even when the controller is offline.
 Scheduled backups start disabled. Keep a separate recovery export and a copy
 of the backup archive off the appliance.
 
-The watchdog timer is enabled on the image. It monitors the controller, management, nginx,
+The station runs independently of the two local HTTPS services. The controller
+API owns the listener on 8443. Management uses 8445. If the controller API
+restarts, reconnect the console and check the receipt of any outstanding edit
+before submitting it again. The station keeps its active configuration.
+
+The watchdog timer is enabled on the image. It monitors the station, API, management, nginx,
 accounts, Wi-Fi, storage, and the appliance TLS certificates. Each Pi generates
 its own long-lived root on first boot. Trust that root once. A systemd timer checks
 daily and renews the issuing CA, console, and REST credentials at 90 days, before
 their 120-day validity ends. Renewal retains the trusted root and briefly restarts
-the running controller and management services to load the new credentials.
+the running API and management services to load the new credentials. The
+station retains its process and checks the renewed client identities against
+the same role assignments.
 The root signing key stays on its Pi and is readable only by root. View renewal
 activity with `journalctl -u rpt-advanced-watchdog-renew.service` and watchdog activity with
 `journalctl -u rpt-advanced-watchdog.service`.
+
+Use `sudo systemctl reload rpt-advanced.service` to apply the working
+configuration, including while the controller API is offline. A successful
+reload publishes a fresh revision even if the working files are unchanged.
+Check `journalctl -u rpt-advanced.service` for the reload receipt.
 
 ### Inbound services
 
@@ -55,7 +67,7 @@ sudo apt upgrade
 
 APT offers an upgrade when a newer package version is published in the signed archive and can install newly required dependencies from that archive. The image's `packages.json` records the exact project packages installed when the image was built. The image smoke check verifies that the archive offers every package recorded there. [Project package repository](https://cpeter1207.github.io/USBRadioPlus/)
 
-## Move an existing image to System Management
+## Move an existing image to the separate API
 
 Plan a maintenance window **before upgrading an older card**. Starting with
 controller `0.1.0~alpha30-1`, APT installs the management package and transfers
@@ -63,6 +75,14 @@ ownership of `/usr/bin/rpt-advanced-store`. This can also happen during an older
 image's pending first-boot upgrade. The former controller restore command
 retires at this point. System Management remains disabled until you enrol the
 appliance. Cards that already received the packages can still be migrated.
+
+An ordinary package upgrade leaves HTTPS with its current owner. The steps
+below support both earlier images and cards already running System Management.
+On an enrolled card, wait for all management operations and certificate renewal
+to finish. Use a window with no scheduled backups. The migration checks the
+standard operator, console proxy and management probe identities. Customized
+client roles need a separate migration. Keep the original card offline and
+keep the backup archives and recovery export separately.
 
 Use the local console and a trusted copy of the target image release's source
 tree. Keep its verified `packages.json` available on separate media. The new
@@ -74,7 +94,9 @@ APT run. Resolve any outstanding edits or conflicting automatic upgrades first.
 1. From the source tree on the original Pi, run
    `sudo python3 scripts/migrate_image.py checkpoint`. The local record covers
    the package versions, helper owner, active revision, identity and key
-   fingerprints. Shut down immediately after the check succeeds.
+   fingerprints. On an enrolled card, a separate `pre-api.json` checkpoint
+   also records fingerprints for the backup key and management ledger. It
+   preserves the earlier checkpoint. Shut down immediately after the check succeeds.
 2. Make a complete offline copy of the card. Secure the original separately.
    Keep only one copy online at a time because both cards have the same
    device identity and keys.
@@ -83,9 +105,11 @@ APT run. Resolve any outstanding edits or conflicting automatic upgrades first.
    The script checks signed candidates, simulates the transaction and verifies
    the cached packages before stopping services. A held, missing or changed
    candidate blocks the switch. It reinstalls the selected versions on the
-   clone, keeps the appliance CA and store keys, and switches renewal to the
-   watchdog. It checks the active revision and both management authentication
-   boundaries after startup.
+   clone, keeps the appliance CA and store keys, and assigns HTTPS to
+   `rpt-advanced-api.service`. On an enrolled card it checks both management
+   writer locks and preserves the ledger and backup key. A busy worker, pending
+   restore or changed checkpoint stops the migration. It checks the active
+   revision and both management authentication boundaries after startup.
 4. Sign in again as the owner, open **System Management** and confirm the
    expected station configuration. Keep the original offline until you accept
    the migrated system and verify a new backup.
@@ -94,8 +118,8 @@ For rollback, shut down and retain the clone separately. Boot the preserved
 original and run `sudo python3 scripts/migrate_image.py verify-rollback` from
 the same source tree. Check console sign-in and station operation. This
 restores the state at cloning time. Later changes on the clone stay on that
-card. If the original already contained the package pair, rollback returns to
-that pair with management disabled.
+card. Rollback restores the original listener and the original management
+enrollment state.
 
 ### Replacement media
 

@@ -15,18 +15,24 @@ from urllib.parse import quote, urlsplit
 
 UPSTREAM = Path(__file__).resolve().parents[1] / "inputs/upstream.json"
 MANAGEMENT = "rpt-advanced-management"
+API = "rpt-advanced-api"
+API_PACKAGES = (API, "librptadvstatus1", "librptadvcontrollerapi1")
 MINIMUM = {
-    "rpt-advanced": "0.1.0~alpha30-1",
-    "rpt-advanced-cli": "0.1.0~alpha30-1",
-    "librptadv-product3": "0.1.0~alpha30-1",
+    "rpt-advanced": "0.1.0~alpha35-1",
+    "rpt-advanced-cli": "0.1.0~alpha35-1",
+    "librptadv-product3": "0.1.0~alpha35-1",
+    API: "0.1.0~alpha1-1",
+    "librptadvstatus1": "0.1.0~alpha1-1",
+    "librptadvcontrollerapi1": "0.1.0~alpha2-1",
     "librptadvschedule1": "0.1.0~alpha3-1",
-    MANAGEMENT: "0.1.0~alpha1-1",
-    "rpt-advanced-watchdog": "0.1.0~alpha2-1",
+    MANAGEMENT: "0.1.0~alpha4-1",
+    "rpt-advanced-watchdog": "0.1.0~alpha3-1",
     "rpt-advanced-console": "0.1.0~alpha7",
 }
 COHORT = {
     "rpt-advanced": "arm64",
     MANAGEMENT: "arm64",
+    **dict.fromkeys(API_PACKAGES, "arm64"),
     "librptadv-product3": "arm64",
     "librptadvschedule1": "arm64",
     "rpt-advanced-console": "all",
@@ -35,6 +41,9 @@ COHORT = {
     "rpt-advanced-watchdog": "all",
 }
 PUBLIC_RELEASES = {
+    API: "https://github.com/cpeter1207/rpt-advanced-api/releases/download/",
+    "librptadvstatus1": "https://github.com/cpeter1207/librptadvstatus/releases/download/",
+    "librptadvcontrollerapi1": "https://github.com/cpeter1207/librptadvcontrollerapi/releases/download/",
     MANAGEMENT: "https://github.com/cpeter1207/rpt-advanced-management-releases/releases/download/",
     "rpt-advanced-console": "https://github.com/cpeter1207/rpt-advanced-web-console/releases/download/",
     "rpt-advanced-defaults": "https://github.com/cpeter1207/rpt-advanced-defaults/releases/download/",
@@ -143,14 +152,14 @@ def validate_release_manifest(path, *, component=None):
             require(prefix, f"{name} has no approved public release publisher")
             require(item["url"].startswith(prefix),
                     f"{name} must come from its public release repository")
-        if name == MANAGEMENT:
+        if name in (MANAGEMENT, API):
             source = sources[item["source"]]["url"]
             base = item["url"].rsplit("/", 1)[0]
             require(re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9.]+)?",
                                  base.removeprefix(PUBLIC_RELEASES[name])) and
                     source.rsplit("/", 1)[0] == base and
                     re.fullmatch(r"[a-zA-Z0-9+._~-]+\.tar\.(?:gz|xz)", source.rsplit("/", 1)[1]),
-                    "management source release must match the public package release")
+                    f"{name} source release must match the public package release")
         asset = Path(urlsplit(item["url"]).path).name
         require(re.fullmatch(r"[A-Za-z0-9+._~-]+\.deb", asset), f"invalid asset name: {name}")
         require(asset not in assets, f"duplicate asset name: {asset}")

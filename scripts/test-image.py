@@ -215,19 +215,90 @@ class FirstBootApt(unittest.TestCase):
                     record = migration.snapshot()
                     self.assertEqual(record["helper_owner"], owner)
                     self.assertEqual(MANAGEMENT in record["versions"], owner == MANAGEMENT)
+                    self.assertNotIn("rpt-advanced-api", record["versions"])
                 query.return_value = "other: /usr/bin/rpt-advanced-store\n"
                 with self.assertRaisesRegex(ValueError, "helper owner"):
                     migration.snapshot()
                 query.return_value = f"{MANAGEMENT}: /usr/bin/rpt-advanced-store\n"
                 (root / "enabled").touch()
-                with self.assertRaisesRegex(ValueError, "pre-management"):
+                with self.assertRaisesRegex(ValueError, "management ingress"):
+                    migration.snapshot()
+
+    def test_enrolled_checkpoint_protects_history_archive_key_and_recovery(self):
+        import fcntl
+        import migrate_image as migration
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ledger = root / "state"
+            jobs = root / "jobs"
+            for folder in (ledger, jobs):
+                folder.mkdir()
+                (folder / "worker.lock").touch()
+            for marker in ("complete", "enabled", "image-provisioned", "root.key", "ca.pem"):
+                (root / marker).touch()
+            (root / "http").symlink_to("/usr/share/rpt-advanced-management/nginx/http.conf")
+            provision.put_json(root / "identity", {"id": "store", "host": "radio.local"})
+            provision.put_json(root / "service", {
+                "store_uuid": "store", "store_path": str(provision.STORE), "write_key_id": "current"})
+            for name in (provision.BACKUP_KEY, provision.STORE_PREFIX + "current"):
+                provision.write(root / name, os.urandom(32))
+            history = ledger / "ledger.json"
+            def receipt(state):
+                return {"receipt": {"state": state}}
+            provision.put_json(history, {"entries": [receipt("succeeded"), receipt("draft")]})
+            with (
+                patch.multiple(migration, CHECKPOINT=root / "pre-management.json", HTTP=root / "http",
+                               LEDGER=ledger, JOBS=jobs),
+                patch.multiple(migration.image, CONFIG=root, MANAGEMENT=root, SERVICE=root / "service",
+                               IDENTITY=root / "identity", CREDENTIALS=root),
+                patch.object(migration, "helper", return_value=MANAGEMENT),
+                patch.object(migration, "versions", side_effect=sorted),
+                patch.object(migration, "active_revision", return_value="original"),
+            ):
+                self.assertEqual(migration.checkpoint_path(), root / "pre-api.json")
+                checkpoint = {**migration.snapshot(), "active_revision": "original"}
+                self.assertEqual(checkpoint["management"]["ledger"], hashlib.sha256(history.read_bytes()).hexdigest())
+                migration.verify_original(checkpoint)
+                for folder in (ledger, jobs):
+                    with (folder / "worker.lock").open("rb") as lock:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        with self.assertRaisesRegex(ValueError, "busy"):
+                            with migration.management_lease():
+                                self.fail("accepted competing lease")
+                with migration.management_lease():
+                    migration.verify_original(checkpoint)
+                (jobs / "restore.json").touch()
+                with self.assertRaisesRegex(ValueError, "recovery"):
+                    migration.snapshot()
+                (jobs / "restore.json").unlink()
+                provision.put_json(jobs / "job.json", receipt("running"))
+                with self.assertRaisesRegex(ValueError, "job"):
+                    migration.snapshot()
+                provision.put_json(jobs / "job.json", receipt("succeeded"))
+                for state in ("running", "queued", "unknown"):
+                    provision.put_json(history, {"entries": [receipt(state)]})
+                    with self.assertRaisesRegex(ValueError, "operation"):
+                        migration.snapshot()
+                provision.put_json(history, {"entries": [receipt("failed")]})
+                with self.assertRaisesRegex(ValueError, "changed"):
+                    migration.verify_original(checkpoint)
+                provision.put_json(history, {"entries": [receipt("succeeded"), receipt("draft")]})
+                provision.write(root / provision.BACKUP_KEY, os.urandom(32))
+                with self.assertRaisesRegex(ValueError, "changed"):
+                    migration.verify_original(checkpoint)
+                (root / "external-api").touch()
+                with self.assertRaisesRegex(ValueError, "external API"):
                     migration.snapshot()
 
     def test_migration_preserves_local_settings_and_rejects_an_identity_mismatch(self):
         import migrate_image
 
         identity = {"id": "test-uuid", "host": "test.local"}
-        service = {"store_uuid": identity["id"], "clients": [{"identity": "operator-cli"}],
+        clients = [{"identity": "operator-cli", "leaf_certificate": "operator-leaf"},
+                   {"identity": "console-proxy", "leaf_certificate": "proxy-leaf",
+                    "browser_principal_proxy": True}]
+        service = {"store_uuid": identity["id"], "clients": clients,
                    "access": {"issuer": "https://test.local/oidc"}, "extra": "local-setting"}
         nginx = "  include /usr/share/rpt-advanced/nginx/controller-server.conf;\n"
         env = "RPT_ADVANCED_ACCOUNT_OWNERS=first\n"
@@ -235,6 +306,8 @@ class FirstBootApt(unittest.TestCase):
                "certificates": [{"name": "controller-api", "path": "/old"}]}
         config = migrate_image.configure(identity, service, nginx, env, old)
         self.assertEqual(config[0]["extra"], "local-setting")
+        self.assertTrue(config[0]["refresh_client_pins"])
+        self.assertIn({"unit": "rpt-advanced-api.service"}, config[3]["services"])
         self.assertEqual(config[0]["clients"][-1], provision.PROBE)
         self.assertIn("/rpt-advanced-management/nginx/server.conf", config[1])
         self.assertEqual(config[2], env + "RPT_ADVANCED_MANAGEMENT_ISSUER=https://test.local/oidc\n")
@@ -242,6 +315,9 @@ class FirstBootApt(unittest.TestCase):
         self.assertFalse(config[3]["wifi"]["recover"])
         self.assertEqual(config, migrate_image.configure(identity, *config))
         for bad in [{"store_uuid": "different"}, {"access": {"issuer": "https://other.local/oidc"}},
+                    {"clients": [*clients, clients[0]]}, {"clients": clients[:1]},
+                    {"clients": [*clients, {"identity": "other", "leaf_certificate": "other-leaf"}]},
+                    {"clients": [clients[0], {**clients[1], "browser_principal_proxy": False}]},
                     {"clients": [{"identity": provision.PROBE["identity"], "leaf_certificate": "proxy-leaf"}]}]:
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 migrate_image.configure(identity, {**service, **bad}, nginx, env, old)
@@ -324,7 +400,10 @@ class FirstBootApt(unittest.TestCase):
             checkpoint = {"identity": identity, "keys": {store: expected}, "ca": "retained", "versions": []}
             provision.put_json(root / "previous", {**checkpoint, "active_revision": "expected"})
             provision.put_json(root / "service", {
-                "store_uuid": identity["id"], "clients": [], "access": {"issuer": "https://radio.local/oidc"}})
+                "store_uuid": identity["id"], "clients": [
+                    {"identity": "operator-cli", "leaf_certificate": "operator-leaf"},
+                    {"identity": "console-proxy", "leaf_certificate": "proxy-leaf", "browser_principal_proxy": True}
+                ], "access": {"issuer": "https://radio.local/oidc"}})
             provision.put_json(root / "watchdog", {})
             provision.write(root / "nginx", "include /usr/share/rpt-advanced/nginx/controller-server.conf;\n")
             provision.write(root / "accounts.env", "RPT_ADVANCED_ACCOUNT_OWNERS=first\n")
@@ -362,6 +441,10 @@ class FirstBootApt(unittest.TestCase):
                 owner.assert_called_with(MANAGEMENT)
                 verify.assert_called_once_with("radio.local", "expected")
                 self.assertTrue((root / "enabled").is_file())
+                for marker in ("station-probe", "station-recovery", "external-api"):
+                    self.assertTrue((root / marker).is_file(), marker)
+                ordering = (root / "units/rpt-advanced.service.d/image-order.conf").read_text()
+                self.assertNotIn("rpt-advanced-accounts.service", ordering)
                 calls = [call.args for call in run.call_args_list]
                 stopped = calls.index(("systemctl", "disable", "--now", "rpt-advanced-image-renew.timer"))
                 self.assertLess(calls.index((*migration.APT, "--download-only", "install", *pins)), stopped)
@@ -369,10 +452,35 @@ class FirstBootApt(unittest.TestCase):
                 self.assertIn(("nginx", "-t"), calls)
                 started = next(command for command in calls if command[:2] == ("systemctl", "start"))
                 for unit in ("rpt-advanced-oauth.service", "rpt-advanced-dex.service", "nginx.service",
-                             "rpt-advanced-accounts.service", "rpt-advanced.service",
+                             "rpt-advanced-accounts.service", "rpt-advanced.service", "rpt-advanced-api.service",
                              "rpt-advanced-management.service", "rpt-advanced-management-job.socket"):
                     self.assertIn(unit, started)
                     self.assertIn(("systemctl", "is-active", "--quiet", unit), calls)
+
+                # Exercise the same deployment transaction with management already enrolled.
+                run.reset_mock()
+                verify.reset_mock()
+                checkpoint["management"] = {"ledger": "old", "backup_key": "retained"}
+                provision.put_json(root / "pre-api.json", {**checkpoint, "active_revision": "expected"})
+                with (
+                    patch.object(migration, "management_lease") as lease,
+                    patch.object(migration, "management_state", return_value=checkpoint["management"]),
+                    patch.object(migration.image, "install_keys") as install,
+                ):
+                    migration.migrate({"packages": []})
+                    lease.return_value.__enter__.assert_called_once()
+                    install.assert_not_called()
+                verify.assert_called_once_with("radio.local", "expected")
+                calls = [call.args for call in run.call_args_list]
+                paused = (*migration.SERVICES, *migration.ADMISSION)
+                pause = calls.index(("systemctl", "mask", "--runtime", "--now", *paused))
+                install = calls.index((*migration.APT, "--no-download", "install", *pins))
+                resume = calls.index(("systemctl", "unmask", "--runtime", *paused))
+                self.assertLess(pause, install)
+                self.assertLess(install, resume)
+                self.assertIn(("systemctl", "stop", "rpt-advanced-watchdog-renew.timer"), calls[:pause])
+                self.assertFalse(any("rpt-advanced-image-renew.timer" in args for args in calls))
+                self.assertEqual((root / "http").readlink(), migration.HTTP_TARGET)
 
     def test_activation_waits_for_the_probe_proxy_and_browser_boundary(self):
         import migrate_image as migration
@@ -527,6 +635,20 @@ class ImageInputs(unittest.TestCase):
         self.assertEqual(inputs.PUBLIC_RELEASES[MANAGEMENT], MANAGEMENT_PREFIX)
         inputs.check_management_publisher(inventory)
 
+    def test_api_and_its_signed_providers_are_one_image_cohort(self):
+        inventory = inputs.read_json(ROOT / "inputs/components.json")
+        for name in ("rpt-advanced-api", "librptadvstatus", "librptadvcontrollerapi"):
+            self.assertEqual(inventory.count("cpeter1207/" + name), 1)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "manifest.json"
+            for key, replacement in (("url", "https://example.invalid/wrong.deb"), ("source", "release")):
+                manifest = self.manifest()
+                api = next(row for row in manifest["packages"] if row["package"] == "rpt-advanced-api")
+                api[key] = replacement
+                path.write_text(json.dumps(manifest))
+                with self.assertRaises(ValueError):
+                    validate_release_manifest(path)
+
     def test_management_requires_an_approved_publisher_and_bound_source(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "packages.json"
@@ -551,6 +673,11 @@ class ImageInputs(unittest.TestCase):
             path = Path(directory) / "packages.json"
             for package, version in (
                 (MANAGEMENT, None), (MANAGEMENT, "0.1.0~alpha0-1"),
+                (MANAGEMENT, "0.1.0~alpha3-1"),
+                ("rpt-advanced-api", None), ("rpt-advanced-api", "0.1.0~alpha0-1"),
+                ("librptadvstatus1", None), ("librptadvcontrollerapi1", "0.1.0~alpha1-1"),
+                ("rpt-advanced-watchdog", "0.1.0~alpha2-1"),
+                ("rpt-advanced", "0.1.0~alpha34-1"),
                 ("rpt-advanced", "0.1.0~alpha29-1"),
                 ("rpt-advanced-cli", "0.1.0~alpha31-1"),
                 ("librptadv-product3", "0.1.0~alpha29-1"),
@@ -640,21 +767,27 @@ class ImageInputs(unittest.TestCase):
             ("rpt-advanced-cli", "arm64", "rpt_advanced"),
             ("librptadv-product3", "arm64", "rpt_advanced"),
             ("librptadvschedule1", "arm64", "librptadvschedule"),
+            ("librptadvstatus1", "arm64", "librptadvstatus"),
+            ("librptadvcontrollerapi1", "arm64", "librptadvcontrollerapi"),
+            ("rpt-advanced-api", "arm64", "rpt-advanced-api"),
             (MANAGEMENT, "arm64", MANAGEMENT_PUBLISHER.split("/")[1]),
             ("rpt-advanced-console", architecture, console),
             ("rpt-advanced-defaults", "all", "rpt-advanced-defaults"),
             ("rpt-advanced-watchdog", "all", "rpt-advanced-watchdog"),
         ):
             rows.append({
-                "package": name, "version": "0.1.0~alpha30-1", "architecture": arch,
+                "package": name, "version": "0.1.0~alpha35-1", "architecture": arch,
                 "sha256": "a" * 64, "source": "release",
                 "url": f"https://github.com/cpeter1207/{repo}/releases/download/v0.1.0/{name}_{arch}.deb",
             })
         management = next(row for row in rows if row["package"] == MANAGEMENT)
-        management.update(source="management", version="0.1.0~alpha1-1",
-                          url=MANAGEMENT_PREFIX + "v0.1.0-alpha1/rpt-advanced-management_0.1.0.alpha1-1_arm64.deb")
+        management.update(source="management", version="0.1.0~alpha4-1",
+                          url=MANAGEMENT_PREFIX + "v0.1.0-alpha4/rpt-advanced-management_0.1.0.alpha4-1_arm64.deb")
+        api = next(row for row in rows if row["package"] == "rpt-advanced-api")
+        api.update(source="api", version="0.1.0~alpha1-1")
         return {"packages": rows, "sources": {
-            "management": {"url": MANAGEMENT_PREFIX + "v0.1.0-alpha1/rpt-advanced-management-0.1.0-alpha1.tar.gz",
+            "api": {"url": api["url"].rsplit("/", 1)[0] + "/api.tar.gz", "sha256": "d" * 64},
+            "management": {"url": MANAGEMENT_PREFIX + "v0.1.0-alpha4/rpt-advanced-management-0.1.0-alpha4.tar.gz",
                            "sha256": "c" * 64},
             "release": {"url": "https://example.invalid/source.tar.gz", "sha256": "b" * 64}
         }}
@@ -774,12 +907,21 @@ class ImageInputs(unittest.TestCase):
                 provision.configure_controller("store-id", "radio.local", "owner", "recovered")
                 document = json.loads(provision.SERVICE.read_text())
                 self.assertEqual(document["write_key_id"], "recovered")
+                self.assertTrue(document["refresh_client_pins"])
                 self.assertIn({"identity": "appliance-management-probe", "leaf_certificate": "probe-leaf"},
                               document["clients"])
                 self.assertIn("RPT_ADVANCED_MANAGEMENT_ISSUER=https://radio.local/oidc\n",
                               (config / "accounts.env").read_text())
                 environment = (dropins / "rpt-advanced.service.d/image-credentials.conf").read_text()
                 self.assertIn("rpt-advanced.tls.probe-leaf:", environment)
+                self.assertNotIn("server-key", environment)
+                self.assertNotIn("client-key", environment)
+                api = (dropins / "rpt-advanced-api.service.d/image-credentials.conf").read_text()
+                self.assertIn("rpt-advanced.tls.server-key:", api)
+                self.assertIn("rpt-advanced.tls.proxy-leaf:", api)
+                self.assertNotIn("rpt-advanced.aead", api)
+                self.assertNotIn("backup-key", api)
+                self.assertNotIn("client-key", api)
                 self.assertIn("rpt-advanced.aead.recovered:", environment)
                 self.assertIn("rpt-advanced.aead.older:", environment)
                 self.assertNotIn("backup-key", environment)
@@ -792,6 +934,15 @@ class ImageInputs(unittest.TestCase):
 
     def test_image_contract_requires_watchdog_and_management_before_first_boot(self):
         units = ROOT / "overlay/etc/systemd/system"
+        station = (units / "rpt-advanced.service.d/image-order.conf").read_text()
+        self.assertIn("Requires=rpt-advanced-image-provision.service", station)
+        self.assertNotIn("rpt-advanced-accounts.service", station)
+        for selector in ("EXTERNAL_API", "STATION_PROBE", "STATION_RECOVERY"):
+            self.assertIn("RPT_ADVANCED_" + selector + "=1", station)
+        api = (units / "rpt-advanced-api.service.d/image-order.conf").read_text()
+        self.assertIn("Wants=rpt-advanced-accounts.service", api)
+        self.assertIn("Requires=rpt-advanced-image-provision.service", api)
+        self.assertNotIn("Requires=rpt-advanced.service", api)
         self.assertEqual(list(units.glob("rpt-advanced-image-renew.*")), [])
         build = (ROOT / "scripts/build-image.sh").read_text()
         for item in ("nfs-common", "cifs-utils", "rclone", "fuse3", "rpt-advanced-management.service",
@@ -803,6 +954,7 @@ class ImageInputs(unittest.TestCase):
         self.assertIn("/usr/share/rpt-advanced-management/nginx/server.conf", template)
         watchdog = json.loads((ROOT / "inputs/watchdog.json").read_text())
         self.assertIn({"unit": "rpt-advanced-management.service"}, watchdog["services"])
+        self.assertIn({"unit": "rpt-advanced-api.service"}, watchdog["services"])
         leaves = {Path(item["path"]).name for item in watchdog["certificates"]
                   if "/image-credentials/active/" in item["path"]}
         self.assertTrue({"probe-leaf.pem", "server-leaf.pem", "appliance-leaf.pem",
@@ -813,9 +965,16 @@ class ImageInputs(unittest.TestCase):
         for step in (
             "verify-signed", "rpt-advanced-watchdog-renew.timer",
             "/usr/libexec/rpt-advanced-watchdog/pki.py renew --force",
+            '/proc/$pid/root/run/credentials/$1', 'rpt-advanced.aead.image-key-1',
+            'test "$(invocation rpt-advanced)" = "$station"',
+            'test "$(invocation rpt-advanced-api)" != "$listener"',
+            'test "$(revision)" = "$before"', '--cert /proc/self/fd/3',
+            'test "$old_status" = 403', 'test "$old_status" = 401',
             "browser_sign_in submit", "systemctl restart rpt-advanced-management.service",
             "browser_sign_in receipt", "systemctl stop rpt-advanced.service",
             "browser_sign_in offline", "systemctl stop rpt-advanced-management.service",
+            "systemctl stop rpt-advanced-api.service", "systemctl start rpt-advanced-api.service",
+            "systemctl reload rpt-advanced.service", "browser_sign_in accounts",
             "systemctl is-active --quiet rpt-advanced-management.service",
             "sudo mountpoint --quiet /mnt/rpt-advanced-backups &&",
             'test "$proxy_status" = 403',
@@ -823,7 +982,15 @@ class ImageInputs(unittest.TestCase):
         ):
             self.assertIn(step, smoke)
         self.assertNotIn("provision.py renew", smoke)
+        unavailable = smoke.split("systemctl stop rpt-advanced-api.service", 1)[1].split(
+            "systemctl start rpt-advanced-api.service", 1)[0]
+        self.assertIn("browser_sign_in offline", unavailable)
+        self.assertIn("systemctl reload rpt-advanced.service", unavailable)
+        self.assertIn('state["active_revision"] != state["desired_revision"]', smoke)
         login = (ROOT / "scripts/smoke-login.py").read_text()
+        for step in ('"stop", "rpt-advanced-accounts.service"', '"start", "rpt-advanced-accounts.service"',
+                     "error.code not in (401, 403, 503)"):
+            self.assertIn(step, login)
         for step in ("/api/v1/management/", "rpt:operations", "create_backup", "X-CSRF-Token"):
             self.assertIn(step, login)
 
@@ -847,7 +1014,10 @@ class ImageInputs(unittest.TestCase):
         defaults = "cpeter1207/rpt-advanced-defaults"
         watchdog = "cpeter1207/rpt-advanced-watchdog"
         pins = {controller: "v0.1.0", console: "v0.2.0", defaults: "v1.0.0", watchdog: "v0.1.0-alpha1"}
-        pins.update({MANAGEMENT_PUBLISHER: "v0.1.0-alpha1", "cpeter1207/librptadvschedule": "v0.1.0-alpha3"})
+        pins.update({MANAGEMENT_PUBLISHER: "v0.1.0-alpha4", "cpeter1207/librptadvschedule": "v0.1.0-alpha3",
+                     "cpeter1207/librptadvstatus": "v0.1.0-alpha1",
+                     "cpeter1207/librptadvcontrollerapi": "v0.1.0-alpha2",
+                     "cpeter1207/rpt-advanced-api": "v0.1.0-alpha1"})
         manifest = self.manifest()
         requested = {
             "repository": controller, "tag": pins[controller],
@@ -892,13 +1062,15 @@ class ImageInputs(unittest.TestCase):
             self.assertEqual(cohort[console]["tag"], "v0.2.0")
             self.assertEqual(cohort[defaults]["tag"], "v1.0.0")
             self.assertEqual(cohort[watchdog]["tag"], "v0.1.0-alpha1")
-            self.assertEqual(cohort[MANAGEMENT_PUBLISHER]["tag"], "v0.1.0-alpha1")
+            self.assertEqual(cohort[MANAGEMENT_PUBLISHER]["tag"], "v0.1.0-alpha4")
+            self.assertEqual(cohort["cpeter1207/rpt-advanced-api"]["tag"], "v0.1.0-alpha1")
             self.assertEqual({row["package"] for row in packages["packages"]},
                              {row["package"] for row in manifest["packages"]})
             self.assertEqual(set(packages["sources"]), {
                 "cpeter1207.rpt_advanced", "cpeter1207.rpt-advanced-web-console",
                 "cpeter1207.rpt-advanced-defaults", "cpeter1207.rpt-advanced-watchdog",
                 "cpeter1207.rpt-advanced-management-releases", "cpeter1207.librptadvschedule",
+                "cpeter1207.rpt-advanced-api", "cpeter1207.librptadvstatus", "cpeter1207.librptadvcontrollerapi",
             })
             with self.assertRaisesRegex(ValueError, "digest mismatch"):
                 release.resolve(list(pins), dict(requested, manifest_sha256="b" * 64))

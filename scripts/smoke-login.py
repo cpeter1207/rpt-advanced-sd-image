@@ -5,6 +5,7 @@
 import http.cookiejar
 import json
 import ssl
+import subprocess
 import sys
 import time
 import urllib.error
@@ -162,6 +163,38 @@ def management(browser, cookies, host, mode):
             raise SystemExit("Offline replay did not return the same successful receipt.")
 
 
+def accounts_interruption(browser, host):
+    """Use the same authenticated browser before, during and after account loss."""
+    request = urllib.request.Request(host + "/api/v1/health/", headers={"Accept": "application/hal+json"})
+
+    def revision():
+        with browser.open(request, timeout=15) as reply:
+            return UUID(json.load(reply)["status"]["active_revision"])
+
+    before = revision()
+    try:
+        subprocess.run(["sudo", "systemctl", "stop", "rpt-advanced-accounts.service"], check=True)
+        try:
+            revision()
+        except urllib.error.HTTPError as error:
+            if error.code not in (401, 403, 503) or str(before).encode() in error.read():
+                raise
+        else:
+            raise SystemExit("An existing browser session retained access during account loss.")
+    finally:
+        subprocess.run(["sudo", "systemctl", "start", "rpt-advanced-accounts.service"], check=True)
+    for _ in range(20):
+        try:
+            if revision() != before:
+                raise SystemExit("The station revision changed during account restart.")
+            return
+        except urllib.error.HTTPError as error:
+            if error.code != 503:
+                raise
+            time.sleep(1)
+    raise SystemExit("Authenticated access did not recover after account restart.")
+
+
 def main():
     host = f"https://{sys.argv[1]}"
     password_path = Path(sys.argv[2])
@@ -206,6 +239,8 @@ def main():
         api = json.load(reply)
     if "rpt:access-users" not in api.get("_links", {}):
         raise SystemExit("The signed-in Linux owner did not receive its controller authority.")
+    if mode == "accounts":
+        accounts_interruption(browser, host)
 
 
 if __name__ == "__main__":

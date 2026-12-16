@@ -149,6 +149,7 @@ for _ in {1..72}; do
     fi
     if "${remote[@]}" 'sudo test -f /var/lib/rpt-advanced/image-activated &&
         systemctl is-active --quiet rpt-advanced-management.service &&
+        systemctl is-active --quiet rpt-advanced-api.service &&
         sudo mountpoint --quiet /mnt/rpt-advanced-backups &&
         systemctl is-active --quiet rpt-advanced-oauth.service' 2>/dev/null; then
         break
@@ -160,8 +161,24 @@ stage='verify controller, services, timers, and firewall'
 "${remote[@]}" 'sh -seu' >"$logs/smoke-services.log" <<'SH'
     sudo test -f /var/lib/rpt-advanced/image-activated
     sudo test -f /etc/rpt-advanced-management/enabled
+    sudo test -f /etc/rpt-advanced-management/station-probe
+    sudo test -f /etc/rpt-advanced-management/station-recovery
+    sudo test -f /etc/rpt_advanced/external-api
+    sudo test -f /etc/rpt_advanced/api-client-pins.json
+    sudo test -S /run/rpt-advanced-control/api.sock
+    credentials() {
+        pid=$(systemctl show -p MainPID --value "$1")
+        test "$pid" -gt 1
+        echo "/proc/$pid/root/run/credentials/$1"
+    }
+    station=$(credentials rpt-advanced.service)
+    listener=$(credentials rpt-advanced-api.service)
+    sudo test -f "$station/rpt-advanced.aead.image-key-1"
+    sudo test ! -e "$station/rpt-advanced.tls.server-key"
+    sudo test -f "$listener/rpt-advanced.tls.server-key"
+    sudo test ! -e "$listener/rpt-advanced.aead.image-key-1"
     sudo test ! -e /etc/rpt-advanced-management/first-boot
-    for unit in ssh.service nginx.service nftables.service rpt-advanced.service \
+    for unit in ssh.service nginx.service nftables.service rpt-advanced.service rpt-advanced-api.service \
         rpt-advanced-accounts.service rpt-advanced-dex.service rpt-advanced-oauth.service \
         rpt-advanced-management.service rpt-advanced-management-job.socket \
         rpt-advanced-management-tick.timer rpt-advanced-watchdog-renew.timer; do
@@ -171,7 +188,7 @@ stage='verify controller, services, timers, and firewall'
     sudo mountpoint --quiet /mnt/rpt-advanced-backups
     sudo nft list chain inet rpt_advanced_image input
     sudo nft list chain inet rpt_advanced_oidc require_console_proxy
-    dpkg-query -W rpt-advanced rpt-advanced-cli rpt-advanced-console rpt-advanced-watchdog rpt-advanced-management
+    dpkg-query -W rpt-advanced rpt-advanced-cli rpt-advanced-console rpt-advanced-watchdog rpt-advanced-management rpt-advanced-api librptadvcontrollerapi1 librptadvstatus1
     systemctl is-enabled rpt-advanced-watchdog.timer
     systemctl is-active rpt-advanced-watchdog.timer
     systemctl is-enabled rpt-advanced-watchdog-renew.timer
@@ -270,6 +287,36 @@ browser_sign_in submit
 stage='verify the admitted backup receipt across a management restart'
 "${remote[@]}" 'sudo systemctl restart rpt-advanced-management.service'
 browser_sign_in receipt
+stage='verify the current browser loses authority while accounts is stopped'
+station_id=$("${remote[@]}" 'systemctl show rpt-advanced.service -p InvocationID --value')
+api_id=$("${remote[@]}" 'systemctl show rpt-advanced-api.service -p InvocationID --value')
+browser_sign_in accounts
+test "$station_id" = "$("${remote[@]}" 'systemctl show rpt-advanced.service -p InvocationID --value')"
+test "$api_id" = "$("${remote[@]}" 'systemctl show rpt-advanced-api.service -p InvocationID --value')"
+stage='verify management receipt replay and synchronous reload with the controller API stopped'
+prior=$("${remote[@]}" "sudo rpt-advanced-cli get rpt:health" | python3 -c 'import json,sys,uuid; print(uuid.UUID(json.load(sys.stdin)["status"]["active_revision"]))')
+"${remote[@]}" 'sudo systemctl stop rpt-advanced-api.service'
+browser_sign_in offline
+"${remote[@]}" 'sudo sh -se' <<'SH'
+test "$(systemctl is-active rpt-advanced-api.service)" = inactive
+systemctl reload rpt-advanced.service
+test "$(systemctl is-active rpt-advanced-api.service)" = inactive
+systemctl start rpt-advanced-api.service
+for attempt in $(seq 1 30); do
+    if rpt-advanced-cli get rpt:health >/dev/null 2>&1; then exit 0; fi
+    sleep 1
+done
+exit 1
+SH
+test "$station_id" = "$("${remote[@]}" 'systemctl show rpt-advanced.service -p InvocationID --value')"
+test "$api_id" != "$("${remote[@]}" 'systemctl show rpt-advanced-api.service -p InvocationID --value')"
+"${remote[@]}" "sudo rpt-advanced-cli get rpt:health" | python3 -c '
+import json, sys, uuid
+state = json.load(sys.stdin)["status"]
+if (not state["ready"] or str(uuid.UUID(state["active_revision"])) == sys.argv[1]
+        or state["active_revision"] != state["desired_revision"]):
+    raise SystemExit("Reload did not publish and activate a fresh revision.")
+' "$prior"
 stage='verify independent discovery, stale write rejection and receipt replay with the controller stopped'
 "${remote[@]}" 'sudo systemctl stop rpt-advanced.service'
 browser_sign_in offline
@@ -291,24 +338,41 @@ stage='verify scheduled and forced certificate renewal'
 # Exercise renewal on the disposable guest, trusting the original root.
 "${remote[@]}" 'sudo sh -se' <<'SH'
 cd /etc/rpt_advanced/image-credentials
+invocation() { systemctl show "$1.service" -p InvocationID --value; }
+revision() {
+    rpt-advanced-cli get rpt:health | python3 -I -c 'import json,sys,uuid; print(uuid.UUID(json.load(sys.stdin)["status"]["active_revision"]))'
+}
+station=$(invocation rpt-advanced)
+listener=$(invocation rpt-advanced-api)
+test -n "$station"
+test -n "$listener"
+before=$(revision)
+pins=$(sha256sum /etc/rpt_advanced/api-client-pins.json)
 old=$(readlink active)
 store_before=$(sha256sum rpt-advanced.aead.image-key-1 rpt-advanced.backup-key)
 systemctl start rpt-advanced-watchdog-renew.service
 test "$(readlink active)" = "$old"
-python3 -I /usr/libexec/rpt-advanced-watchdog/pki.py renew --force
+# Hold the original operator identity open across unlink without copying a key.
+exec 3<active/operator-leaf-chain.pem 4<active/operator-leaf.key
+old_probe() {
+    curl --silent --max-time 10 --noproxy '*' --output /dev/null --write-out '%{http_code}' \
+        --cert /proc/self/fd/3 --key /proc/self/fd/4 --cacert ca.pem --header 'Accept: application/hal+json' \
+        --resolve localhost:8443:127.0.0.1 https://localhost:8443/api/v1/health/
+}
+test "$(old_probe)" = 200
+python3 -I /usr/libexec/rpt-advanced-watchdog/pki.py renew --force 3<&- 4<&-
 test "$(readlink active)" != "$old"
 test "$(sha256sum rpt-advanced.aead.image-key-1 rpt-advanced.backup-key)" = "$store_before"
 test ! -e "$old"
-# Type=simple may return from restart before the controller opens the REST listener.
-for attempt in $(seq 1 30); do
-    if rpt-advanced-cli get rpt:health > /dev/null 2>&1; then
-        echo 'PASS: renewed CLI certificate reached the controller.'
-        exit 0
-    fi
-    sleep 1
-done
-systemctl show rpt-advanced.service -p ActiveState -p SubState -p Result >&2
-rpt-advanced-cli get rpt:health
+test "$(invocation rpt-advanced)" = "$station"
+test "$(invocation rpt-advanced-api)" != "$listener"
+test "$(sha256sum /etc/rpt_advanced/api-client-pins.json)" != "$pins"
+test "$(revision)" = "$before"
+old_status=$(old_probe || :)
+exec 3<&- 4<&-
+test "$old_status" = 403 || test "$old_status" = 401 || test "$old_status" = 503 || test "$old_status" = 000
+test "$(revision)" = "$before"
+echo 'PASS: unchanged station and active revision, renewed operator identity and retired leaf refused.'
 SH
 stage='verify original trust and browser login after renewal'
 "${remote[@]}" 'cat /etc/rpt_advanced/appliance-ca.pem' >"$work/renewed-ca.pem"
