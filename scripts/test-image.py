@@ -18,6 +18,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
+from uuid import uuid4
 
 import smoke_status
 
@@ -356,6 +357,31 @@ class FirstBootApt(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "management ingress"):
                     migration.snapshot()
 
+    def test_empty_management_ledger_requires_one_valid_listener_boot(self):
+        import migrate_image as migration
+
+        with tempfile.TemporaryDirectory() as directory:
+            history = Path(directory) / "ledger.json"
+            durable = {
+                "generation": str(uuid4()), "policy": {"enabled": False, "at": ""},
+                "claim": None, "entries": [],
+            }
+            boot = str(uuid4())
+            provision.put_json(history, {**durable, "boot": boot})
+            expected = migration.ledger_digest(history)
+            provision.put_json(history, {**durable, "boot": str(uuid4())})
+            self.assertEqual(migration.ledger_digest(history), expected)
+            for invalid in (None, 1, "invalid", boot.replace("-", ""), "00000000-0000-0000-0000-000000000000"):
+                provision.put_json(history, {**durable, "boot": invalid})
+                with self.assertRaisesRegex(ValueError, "boot"):
+                    migration.ledger_digest(history)
+            provision.put_json(history, durable)
+            with self.assertRaisesRegex(ValueError, "boot"):
+                migration.ledger_digest(history)
+            history.write_text(f'{{"boot":"{boot}","boot":"{boot}",' + json.dumps(durable)[1:])
+            with self.assertRaisesRegex(ValueError, "duplicate"):
+                migration.ledger_digest(history)
+
     def test_enrolled_checkpoint_protects_history_archive_key_and_recovery(self):
         import fcntl
 
@@ -377,9 +403,22 @@ class FirstBootApt(unittest.TestCase):
             for name in (provision.BACKUP_KEY, provision.STORE_PREFIX + "current"):
                 provision.write(root / name, os.urandom(32))
             history = ledger / "ledger.json"
+
             def receipt(state):
                 return {"receipt": {"state": state}}
-            provision.put_json(history, {"entries": [receipt("succeeded"), receipt("draft")]})
+
+            boot, generation = str(uuid4()), str(uuid4())
+            row = {
+                "boot": boot, "request": str(uuid4()), "id": str(uuid4()),
+                "actor": "00000000-0000-0000-0000-000000000000", "identity": None,
+                "configuration": {"submitted": True, "action": {"action": "create_backup"}},
+                "task": "scheduled", "submitted_from": None, **receipt("succeeded"),
+            }
+            book = {
+                "boot": boot, "policy": {"enabled": True, "at": "every day at 00:00 in UTC"},
+                "generation": generation, "claim": [generation, 86400], "entries": [row],
+            }
+            provision.put_json(history, book)
             with (
                 patch.multiple(migration, CHECKPOINT=root / "pre-management.json", HTTP=root / "http",
                                LEDGER=ledger, JOBS=jobs),
@@ -394,8 +433,26 @@ class FirstBootApt(unittest.TestCase):
             ):
                 self.assertEqual(migration.checkpoint_path(), root / "pre-api.json")
                 checkpoint = {**migration.snapshot(), "active_revision": "original"}
-                self.assertEqual(checkpoint["management"]["ledger"], hashlib.sha256(history.read_bytes()).hexdigest())
                 migration.verify_original(checkpoint)
+                # Listener restarts rotate the top-level boot only. The boot
+                # on a submitted operation remains part of its receipt URL.
+                restarted = {**book, "boot": str(uuid4())}
+                provision.put_json(history, restarted)
+                migration.verify_original(checkpoint)
+                for change in (
+                    {"policy": {"enabled": False, "at": ""}}, {"generation": str(uuid4())},
+                    {"claim": [generation, 86401]}, {"entries": []},
+                    {"entries": [{**row, "boot": restarted["boot"]}]},
+                    {"entries": [{**row, **receipt("failed")}]}, {"extra": True},
+                ):
+                    with self.subTest(change=next(iter(change))):
+                        provision.put_json(history, {**restarted, **change})
+                        with self.assertRaisesRegex(ValueError, "changed"):
+                            migration.verify_original(checkpoint)
+                provision.put_json(history, {**book, "entries": [row] * 257})
+                with self.assertRaisesRegex(ValueError, "history"):
+                    migration.management_state()
+                provision.put_json(history, restarted)
                 for folder in (ledger, jobs):
                     with (folder / "worker.lock").open("rb") as lock:
                         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -411,14 +468,14 @@ class FirstBootApt(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "job"):
                     migration.snapshot()
                 provision.put_json(jobs / "job.json", receipt("succeeded"))
-                for state in ("running", "queued", "unknown"):
-                    provision.put_json(history, {"entries": [receipt(state)]})
+                for state in ("running", "queued", "unknown", "draft"):
+                    entry = {**row, **receipt(state)}
+                    if state == "draft":
+                        entry["task"] = None
+                    provision.put_json(history, {**book, "entries": [entry]})
                     with self.assertRaisesRegex(ValueError, "operation"):
                         migration.snapshot()
-                provision.put_json(history, {"entries": [receipt("failed")]})
-                with self.assertRaisesRegex(ValueError, "changed"):
-                    migration.verify_original(checkpoint)
-                provision.put_json(history, {"entries": [receipt("succeeded"), receipt("draft")]})
+                provision.put_json(history, restarted)
                 provision.write(root / provision.BACKUP_KEY, os.urandom(32))
                 with self.assertRaisesRegex(ValueError, "changed"):
                     migration.verify_original(checkpoint)

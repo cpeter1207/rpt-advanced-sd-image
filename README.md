@@ -92,11 +92,12 @@ already running System Management and alpha35 images that opted into the
 separate API. The target release requires at least controller alpha36, API
 alpha3, watchdog alpha4 and management alpha4. The CLI, Product and bundled
 station adapters must match the controller's exact Debian version.
-On an enrolled card, wait for all management operations and certificate renewal
-to finish. Use a window with no scheduled backups. The migration checks the
-standard operator, console proxy and management probe identities. Customized
-client roles need a separate migration. Keep the original card offline and
-keep the backup archives and recovery export separately.
+On an enrolled card, resolve any management drafts and wait for all management
+operations and certificate renewal to finish. Use a window with no scheduled
+backups. The migration checks the standard operator, console proxy and
+management probe identities. Customized client roles need a separate migration.
+Keep the original card offline and keep the backup archives and recovery
+export separately.
 
 Use the local console and a trusted copy of the target image release's source
 tree. Keep its verified `packages.json` available on separate media. The new
@@ -110,8 +111,11 @@ APT run. Resolve any outstanding edits or conflicting automatic upgrades first.
    the package versions (including any staged API), listener selection, helper
    owner, confirmed active revision, identity and key fingerprints. On an
    enrolled card, a separate `pre-api.json` checkpoint
-   also records fingerprints for the backup key and management ledger. It
-   preserves the earlier checkpoint. Shut down immediately after the check succeeds.
+   also records fingerprints for the backup key and management ledger without
+   replacing the earlier checkpoint. Only the listener's current boot ID can
+   change across restarts. The schedule, claims and complete submitted history
+   must match, including the boot ID in every receipt URL. Shut down immediately
+   after the check succeeds.
 2. Make a complete offline copy of the card. Secure the original separately.
    Keep only one copy online at a time because both cards have the same
    device identity and keys.

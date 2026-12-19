@@ -31,6 +31,7 @@ HTTP = Path("/etc/nginx/conf.d/rpt-advanced-management-http.conf")
 HTTP_TARGET = Path("/usr/share/rpt-advanced-management/nginx/http.conf")
 LEDGER = Path("/var/lib/rpt-advanced-management")
 JOBS = Path("/var/lib/rpt-advanced-management-jobs")
+TERMINAL = {"succeeded", "failed", "indeterminate"}
 ADMISSION = (
     "rpt-advanced-management-tick.timer",
     "rpt-advanced-management.service",
@@ -148,24 +149,41 @@ def management_lease():
         yield
 
 
+def ledger_digest(path):
+    """Fingerprint all durable ledger fields across listener restarts."""
+    require(stat.S_ISREG(path.lstat().st_mode), "invalid management ledger")
+    ledger = read_json(path)
+    require(isinstance(ledger, dict), "invalid management ledger")
+    # Management alpha1 through alpha4 rotate this invocation UUID on
+    # startup. Each entry's own boot is durable and part of its URL.
+    boot = ledger.pop("boot", None)
+    try:
+        invocation = UUID(str(boot))
+    except ValueError:
+        raise ValueError("invalid management boot") from None
+    require(invocation.version == 4 and str(invocation) == boot, "invalid management boot")
+    require({"policy", "generation", "claim", "entries"} <= ledger.keys(), "invalid management ledger")
+    entries = ledger["entries"]
+    # The listener expires drafts and retains at most 256 submitted
+    # operations. Fail before cloning if restart would change the history.
+    require(isinstance(entries, list) and len(entries) <= 256, "invalid management history")
+    require(all(
+        row["receipt"]["state"] in TERMINAL and row.get("task") is not None for row in entries
+    ), "unfinished management operation")
+    durable = json.dumps(ledger, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(durable.encode("utf-8")).hexdigest()
+
+
 def management_state():
     require(HTTP.is_symlink() and HTTP.readlink() == HTTP_TARGET, "unexpected management ingress")
     require(not (JOBS / "restore.json").exists(), "pending restore recovery")
-    terminal = {"succeeded", "failed", "indeterminate"}
     job = JOBS / "job.json"
     if job.exists():
-        require(read_json(job)["receipt"]["state"] in terminal, "unfinished management job")
-    ledger = LEDGER / "ledger.json"
-    require(stat.S_ISREG(ledger.lstat().st_mode), "invalid management ledger")
-    data = ledger.read_bytes()
-    entries = json.loads(data, object_pairs_hook=inputs.unique_object)["entries"]
-    require(isinstance(entries, list) and all(
-        row["receipt"]["state"] in terminal | {"draft"} for row in entries
-    ), "unfinished management operation")
+        require(read_json(job)["receipt"]["state"] in TERMINAL, "unfinished management job")
     backup = image.CREDENTIALS / image.BACKUP_KEY
     image.check_key(backup)
     return {
-        "ledger": hashlib.sha256(data).hexdigest(),
+        "ledger": ledger_digest(LEDGER / "ledger.json"),
         "backup_key": hashlib.sha256(backup.read_bytes()).hexdigest(),
     }
 
