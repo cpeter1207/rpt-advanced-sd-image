@@ -175,9 +175,8 @@ def configure_controller(identity, host, owner, key_id):
     put_json(SERVICE, document, mode=0o640, group="rpt-advanced")
 
 
-def select_api_owner():
-    """Select the TLS owner before the watchdog publishes the first client pins."""
-    write(CONFIG / "external-api", "")
+def enable_station_channels():
+    """Allow management to probe and recover the station while HTTPS is down."""
     directory(MANAGEMENT, 0o700)
     for marker in ("station-probe", "station-recovery"):
         write(MANAGEMENT / marker, "")
@@ -303,7 +302,7 @@ def main():
     directory(STORE.parent, 0o700)
     controller = pwd.getpwnam("rpt-advanced")
     os.chown(STORE.parent, controller.pw_uid, controller.pw_gid)
-    select_api_owner()
+    enable_station_channels()
     run("/usr/bin/python3", "-I", WATCHDOG, "bootstrap")
     install_keys(recovered)
     worker_credentials()

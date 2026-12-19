@@ -17,26 +17,30 @@ UPSTREAM = Path(__file__).resolve().parents[1] / "inputs/upstream.json"
 MANAGEMENT = "rpt-advanced-management"
 API = "rpt-advanced-api"
 API_PACKAGES = (API, "librptadvstatus1", "librptadvcontrollerapi1")
+# The standalone package depends on the same binary version for all of these.
+STATION_PACKAGES = (
+    "rpt-advanced", "rpt-advanced-cli", "librptadv-product3",
+    "librptadv-file-adapter2", "librptadv-speech-adapter2",
+    "librptadv-control-standalone-adapter1", "librptadv-resolver-adapter1",
+    "librptadv-jitter-adapter1",
+)
+SPLIT_STATION = "0.1.0~alpha36-1"
 MINIMUM = {
-    "rpt-advanced": "0.1.0~alpha35-1",
-    "rpt-advanced-cli": "0.1.0~alpha35-1",
-    "librptadv-product3": "0.1.0~alpha35-1",
-    API: "0.1.0~alpha1-1",
+    **dict.fromkeys(STATION_PACKAGES, SPLIT_STATION),
+    API: "0.1.0~alpha3-1",
     "librptadvstatus1": "0.1.0~alpha1-1",
     "librptadvcontrollerapi1": "0.1.0~alpha2-1",
     "librptadvschedule1": "0.1.0~alpha3-1",
     MANAGEMENT: "0.1.0~alpha4-1",
-    "rpt-advanced-watchdog": "0.1.0~alpha3-1",
+    "rpt-advanced-watchdog": "0.1.0~alpha4-1",
     "rpt-advanced-console": "0.1.0~alpha7",
 }
 COHORT = {
-    "rpt-advanced": "arm64",
+    **dict.fromkeys(STATION_PACKAGES, "arm64"),
     MANAGEMENT: "arm64",
     **dict.fromkeys(API_PACKAGES, "arm64"),
-    "librptadv-product3": "arm64",
     "librptadvschedule1": "arm64",
     "rpt-advanced-console": "all",
-    "rpt-advanced-cli": "arm64",
     "rpt-advanced-defaults": "all",
     "rpt-advanced-watchdog": "all",
 }
@@ -87,12 +91,12 @@ def check_management_publisher(repositories):
 
 
 def check_cohort(versions):
-    """The first helper handoff requires matching controller, CLI and Product."""
+    """Only install releases that agree on the sole HTTPS owner."""
     for name, floor in MINIMUM.items():
         require(subprocess.run(["dpkg", "--compare-versions", versions[name], "ge", floor],
                                check=False).returncode == 0,
-                f"{name} is older than the management cohort")
-    for name in ("rpt-advanced-cli", "librptadv-product3"):
+                f"{name} is older than the separate API cohort")
+    for name in STATION_PACKAGES[1:]:
         require(versions[name] == versions["rpt-advanced"], f"{name} must match rpt-advanced")
 
 
@@ -266,7 +270,7 @@ def fetch_packages(manifest, directory):
     directory.mkdir(exist_ok=False)
     for item in manifest["packages"]:
         name = item["package"]
-        if name == MANAGEMENT:
+        if name in (MANAGEMENT, API):
             # A private or missing source archive must also block distribution.
             source = manifest["sources"][item["source"]]
             with TemporaryDirectory() as work:

@@ -167,7 +167,7 @@ stage='verify controller, services, timers, and firewall'
     sudo test -f /etc/rpt-advanced-management/enabled
     sudo test -f /etc/rpt-advanced-management/station-probe
     sudo test -f /etc/rpt-advanced-management/station-recovery
-    sudo test -f /etc/rpt_advanced/external-api
+    sudo test ! -e /etc/rpt_advanced/external-api
     sudo test -f /etc/rpt_advanced/api-client-pins.json
     sudo test -S /run/rpt-advanced-control/api.sock
     credentials() {
@@ -178,9 +178,20 @@ stage='verify controller, services, timers, and firewall'
     station=$(credentials rpt-advanced.service)
     listener=$(credentials rpt-advanced-api.service)
     sudo test -f "$station/rpt-advanced.aead.image-key-1"
-    sudo test ! -e "$station/rpt-advanced.tls.server-key"
-    sudo test -f "$listener/rpt-advanced.tls.server-key"
+    for identity in client-ca operator-leaf proxy-leaf probe-leaf; do
+        sudo test -f "$station/rpt-advanced.tls.$identity"
+        sudo test -f "$listener/rpt-advanced.tls.$identity"
+    done
+    for identity in server-leaf issuer server-key; do
+        sudo test ! -e "$station/rpt-advanced.tls.$identity"
+        sudo test -f "$listener/rpt-advanced.tls.$identity"
+    done
+    sudo test -f "$listener/rpt-advanced.tls.api-profile"
     sudo test ! -e "$listener/rpt-advanced.aead.image-key-1"
+    for service in "$station" "$listener"; do
+        sudo test ! -e "$service/rpt-advanced.backup-key"
+        sudo test ! -e "$service/rpt-advanced.cli.client-key"
+    done
     sudo test ! -e /etc/rpt-advanced-management/first-boot
     for unit in ssh.service nginx.service nftables.service rpt-advanced.service rpt-advanced-api.service \
         rpt-advanced-accounts.service rpt-advanced-dex.service rpt-advanced-oauth.service \
@@ -307,6 +318,16 @@ browser_sign_in offline
 test "$(systemctl is-active rpt-advanced-api.service)" = inactive
 systemctl reload rpt-advanced.service
 test "$(systemctl is-active rpt-advanced-api.service)" = inactive
+test -S /run/rpt-advanced-control/api.sock
+python3 -I - <<'PY'
+import errno
+import socket
+
+with socket.socket() as peer:
+    peer.settimeout(2)
+    if peer.connect_ex(("127.0.0.1", 8443)) != errno.ECONNREFUSED:
+        raise SystemExit("Port 8443 did not close with the API service")
+PY
 systemctl start rpt-advanced-api.service
 for attempt in $(seq 1 30); do
     if rpt-advanced-cli get rpt:health >/dev/null 2>&1; then exit 0; fi
@@ -344,14 +365,40 @@ systemctl start rpt-advanced-management.service
 SH
 test "$api_id" = "$("${remote[@]}" 'systemctl show rpt-advanced-api.service -p InvocationID --value')"
 
-stage='verify scheduled and forced certificate renewal'
-# Exercise renewal on the disposable guest, trusting the original root.
+stage='verify station crash recovery and certificate renewal'
 "${remote[@]}" 'sudo sh -se' <<'SH'
 cd /etc/rpt_advanced/image-credentials
 invocation() { systemctl show "$1.service" -p InvocationID --value; }
 revision() {
-    rpt-advanced-cli get rpt:health | python3 -I -c 'import json,sys,uuid; print(uuid.UUID(json.load(sys.stdin)["status"]["active_revision"]))'
+    timeout 5 rpt-advanced-cli get rpt:health | python3 -I -c '
+import json, sys, uuid
+state = json.load(sys.stdin)["status"]
+if state["historical_activation"] != "confirmed" or state["active_revision"] != state["desired_revision"]:
+    raise SystemExit("Station has no confirmed active revision")
+print(uuid.UUID(state["active_revision"]))'
 }
+before=$(invocation rpt-advanced)
+listener=$(invocation rpt-advanced-api)
+test -n "$before"
+test -n "$listener"
+saved=$(revision)
+# Only the disposable guest runs this interruption. Exercise systemd cleanup
+# without the Rust listener's destructor and require a new station process.
+systemctl kill --kill-whom=main --signal=SIGKILL rpt-advanced.service
+recovered=
+for attempt in $(seq 1 60); do
+    after=$(invocation rpt-advanced)
+    if test -n "$after" && test "$after" != "$before" && test -S /run/rpt-advanced-control/api.sock &&
+        recovered=$(revision 2>/dev/null); then
+        break
+    fi
+    sleep 1
+done
+test "$recovered" = "$saved"
+test "$(invocation rpt-advanced-api)" = "$listener"
+echo 'PASS: station restarted with original revision and surviving API.'
+
+# Exercise renewal on the disposable guest, trusting the original root.
 station=$(invocation rpt-advanced)
 listener=$(invocation rpt-advanced-api)
 test -n "$station"

@@ -121,6 +121,8 @@ in_image test -x /usr/bin/rpt-advanced-store
 [[ $(in_image dpkg-query -S /usr/bin/rpt-advanced-store) == 'rpt-advanced-management: /usr/bin/rpt-advanced-store' ]]
 sudo rm -f -- "$target/etc/nginx/sites-enabled/default"
 sudo rm -f -- "$target/etc/ssh/sshd_not_to_be_run"
+# The API package leaves activation to the appliance once provisioning is ordered.
+[[ $(sudo systemctl --root="$target" is-enabled rpt-advanced-api.service) == disabled ]]
 sudo systemctl --root="$target" enable \
     ssh.service avahi-daemon.service nftables.service \
     rpt-advanced-image-provision.service rpt-advanced-image-activate.service \

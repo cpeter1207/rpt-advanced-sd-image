@@ -76,11 +76,21 @@ def helper(expected=None):
     return owner
 
 
-def versions(names):
+def versions(names, *, optional=()):
+    """Include passively installed packages, without requiring them on an older card."""
     installed = subprocess.check_output(
-        ["dpkg-query", "-W", "-f=${Package}=${Version}\n", *sorted(names)], text=True
+        ["dpkg-query", "-W", "-f=${db:Status-Status} ${Package}=${Version}\n"], text=True
     )
-    return installed.splitlines()
+    wanted = set(names).union(optional)
+    found = {}
+    for line in installed.splitlines():
+        status, _, pin = line.partition(" ")
+        name, _, version = pin.partition("=")
+        if name in wanted and status not in ("config-files", "not-installed"):
+            require(status == "installed" and version and name not in found, f"incomplete installation: {name}")
+            found[name] = version
+    require(set(names) <= found.keys(), "missing installed appliance packages")
+    return sorted(f"{name}={version}" for name, version in found.items())
 
 
 def ca_digest():
@@ -106,8 +116,10 @@ def active_revision():
         timeout=5,
     )
     try:
-        revision = UUID(str(json.loads(response.stdout)["status"]["active_revision"]))
-        if revision.int:
+        state = json.loads(response.stdout)["status"]
+        revision = UUID(str(state["active_revision"]))
+        if (revision.int and state["desired_revision"] == str(revision)
+                and state["historical_activation"] == "confirmed"):
             return str(revision)
     except (KeyError, TypeError, ValueError):
         pass
@@ -166,7 +178,6 @@ def snapshot():
         and not (image.MANAGEMENT / "first-boot").exists(),
         "requires an enrolled image",
     )
-    require(not (image.CONFIG / "external-api").exists(), "external API already selected")
     require(not (image.CREDENTIALS / "rotation.json").exists(), "certificate rotation pending")
     # Existing images can take the paired packages through APT without
     # enrolling management. Record that exact state on the rollback card.
@@ -178,6 +189,24 @@ def snapshot():
     packages = set(inputs.MINIMUM).difference(inputs.API_PACKAGES)
     if owner != inputs.MANAGEMENT:
         packages.remove(inputs.MANAGEMENT)
+    pins = versions(packages, optional=inputs.API_PACKAGES)
+    old = dict(pin.split("=", 1) for pin in pins)
+    station = old["rpt-advanced"]
+    require(subprocess.run(["dpkg", "--compare-versions", station, "lt", inputs.SPLIT_STATION]).returncode == 0,
+            "controller already requires the separate API")
+    require(all(old[name] == station for name in inputs.STATION_PACKAGES),
+            "original controller packages do not match")
+    require(subprocess.run(["dpkg", "--compare-versions", old["rpt-advanced-watchdog"],
+                            "lt", "0.1.0~alpha4-1"]).returncode == 0,
+            "watchdog requires the separate API")
+    # Only the transitional alpha35 image used a selector. Keep it on the
+    # rollback card, and quiesce the existing listener on its clone.
+    marker = image.CONFIG / "external-api"
+    selected = marker.exists()
+    require(not marker.is_symlink() and (not selected or (
+        marker.is_file() and inputs.API in old and
+        subprocess.run(["dpkg", "--compare-versions", station, "ge", "0.1.0~alpha35-1"]).returncode == 0
+    )), "unexpected external API selection")
     service = read_json(image.SERVICE)
     identity = read_json(image.IDENTITY)
     require(
@@ -195,13 +224,25 @@ def snapshot():
         "keys": keys,
         "ca": ca_digest(),
         "helper_owner": owner,
-        "versions": versions(packages),
+        "versions": pins,
+        "external_api": selected,
         **extra,
     }
 
 
-def verify_original(previous, *, stopped=False):
-    revision = previous["active_revision"] if stopped else active_revision()
+def verify_original(previous, *, stopped=False, wait=False):
+    revision = previous["active_revision"]
+    if not stopped:
+        # A booting station can answer HTTPS before it has published a revision.
+        # Only wait on rollback. Never retry a successfully read, different UUID.
+        for remaining in reversed(range(15 if wait else 1)):
+            try:
+                revision = active_revision()
+                break
+            except (ValueError, subprocess.SubprocessError):
+                if not remaining:
+                    raise
+                time.sleep(1)
     require(
         previous == {**snapshot(), "active_revision": revision},
         "original revision, package, store or trust identity changed",
@@ -327,7 +368,8 @@ def verify_activation(host, expected):
                 "/api/v1/health/",
             )
             state = json.loads(response)["status"]
-            if state["ready"] is True and state["active_revision"] == expected:
+            if (state["ready"] is True and state["active_revision"] == expected
+                    and active_revision() == expected):
                 # A trusted proxy with no principal must be refused. The
                 # browser request exercises nginx and its OAuth dependency.
                 proxy = status(
@@ -354,6 +396,12 @@ def verify_activation(host, expected):
     raise ValueError("controller, management or browser sign-in is not ready")
 
 
+def require_inactive(unit):
+    state = run("systemctl", "show", "--property=ActiveState", "--value", unit,
+                capture_output=True, text=True)
+    require(state.stdout.strip() == "inactive", f"{unit} is not idle")
+
+
 def migrate(manifest):
     checkpoint = read_json(checkpoint_path())
     verify_original(checkpoint)
@@ -369,6 +417,10 @@ def migrate(manifest):
     if not enrolled:
         require(not HTTP.exists() and not HTTP.is_symlink(), "existing management ingress")
     paused = SERVICES + (ADMISSION if enrolled else ())
+    if checkpoint["external_api"]:
+        paused += ("rpt-advanced-api.service",)
+    elif any(pin.startswith(inputs.API + "=") for pin in checkpoint["versions"]):
+        require_inactive("rpt-advanced-api.service")
     for unit in (*paused, *SIGN_IN):
         run("systemctl", "is-active", "--quiet", unit)
     pins = stage(manifest)
@@ -393,6 +445,8 @@ def migrate(manifest):
         require(inputs.signed_candidates(manifest) == pins, "cohort changed during staging")
         verify_cache(manifest["packages"])
         run(*APT, "--no-download", "install", *pins)
+        require_inactive("rpt-advanced.service")
+        require_inactive("rpt-advanced-api.service")
         if enrolled:
             require(management_state() == checkpoint["management"], "management state changed")
     helper(inputs.MANAGEMENT)
@@ -400,7 +454,12 @@ def migrate(manifest):
         sorted(versions(inputs.MINIMUM)) == sorted(pins),
         "installed cohort differs from release",
     )
-    image.select_api_owner()
+    # Both package accounts now exist. Migration activates without a reboot,
+    # so do not wait for the next boot to provision the shared socket directory.
+    run("systemd-tmpfiles", "--create", "rpt-advanced-api.conf")
+    if checkpoint["external_api"]:
+        (image.CONFIG / "external-api").unlink()
+    image.enable_station_channels()
     run("/usr/bin/python3", "-I", image.WATCHDOG, "bootstrap")
     require(ca_digest() == checkpoint["ca"], "appliance CA changed during migration")
     require(key_digests() == checkpoint["keys"], "store keys changed during migration")
@@ -470,7 +529,7 @@ def main():
             "Power down and preserve this card offline. Run migrate-clone on a copy only."
         )
     elif args.action == "verify-rollback":
-        verify_original(read_json(record))
+        verify_original(read_json(record), wait=True)
         print("Verified the original package, trust, store and active revision.")
     else:
         migrate(inputs.validate_release_manifest(args.manifest))
