@@ -339,6 +339,13 @@ class FirstBootApt(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "helper owner"):
                     migration.snapshot()
                 owner = MANAGEMENT
+                old_checkpoint = {**record, "active_revision": "before"}
+                del old_checkpoint["provider_versions"]
+                packages[inputs.SOFIA] = "1.13.19-0"
+                migration.verify_original(old_checkpoint, stopped=True)
+                with self.assertRaisesRegex(ValueError, "changed"):
+                    migration.verify_original({**record, "active_revision": "before"}, stopped=True)
+                del packages[inputs.SOFIA]
                 packages[inputs.API] = "0.1.0~alpha1-1"
                 staged = migration.snapshot()
                 self.assertFalse(staged["external_api"])
@@ -564,6 +571,27 @@ class FirstBootApt(unittest.TestCase):
                     migrate_image.verify_cache([item], cache)
             deb.write_bytes(b"selected")
             migrate_image.verify_cache([item], cache)
+            station = dict(item, package="rpt-advanced")
+            (cache / deb.name.replace(MANAGEMENT, "rpt-advanced")).write_bytes(b"selected")
+            lang = dict(item, package=inputs.CATALOG, architecture="all", version="1.0.0-1")
+            with patch.object(inputs, "required_providers", return_value=inputs.OWNERS["rpt-advanced"]):
+                with self.assertRaisesRegex(ValueError, "provider selection"):
+                    migrate_image.verify_cache([station], cache)
+            with patch.object(inputs, "required_providers", return_value=set()):
+                with self.assertRaisesRegex(ValueError, inputs.CATALOG):
+                    migrate_image.verify_cache([station, lang], cache)
+                (cache / f"{inputs.CATALOG}_1.0.0-1_all.deb").write_bytes(b"selected")
+                migrate_image.verify_cache([station, lang], cache)
+
+    def test_gateway_plan_rejects_extras_and_version_drift(self):
+        name = "rpt-advanced-phone-gateway"
+        row = {"package": name, "version": "0.1.0~alpha2-1"}
+        plan = f"Inst {name}:arm64 (0.1.0~alpha2-1 project [arm64])"
+        inputs.check_install_plan([row], plan, clean=True)
+        with self.assertRaisesRegex(ValueError, name):
+            inputs.check_install_plan([], plan)
+        with self.assertRaisesRegex(ValueError, name):
+            inputs.check_install_plan([row], plan.replace("alpha2", "alpha3"))
 
     def test_rollback_requires_original_identity_helper_keys_and_versions(self):
         import migrate_image
@@ -800,6 +828,9 @@ class FirstBootApt(unittest.TestCase):
     def test_update_and_upgrade_are_retried_then_skipped_after_completion(self):
         update = "-o APT::Update::Error-Mode=any update"
         upgrade = "-o DPkg::Lock::Timeout=60 -o Dpkg::Options::=--force-confold --with-new-pkgs -y upgrade"
+        smoke = (ROOT / "scripts/smoke-image.sh").read_text()
+        self.assertIn(f"apt-get --simulate {upgrade}", smoke)
+        self.assertIn('verify-plan "$manifest" "$work/first-boot-plan"', smoke)
         helper = ROOT / "overlay/usr/local/libexec/rpt-advanced-image/first-boot-apt"
         for failed_step, first_calls in (("update", [update]), ("upgrade", [update, upgrade])):
             with self.subTest(failed_step=failed_step), tempfile.TemporaryDirectory() as directory:
@@ -1334,6 +1365,56 @@ class ImageInputs(unittest.TestCase):
         for step in ("/api/v1/management/", "rpt:operations", "create_backup", "X-CSRF-Token"):
             self.assertIn(step, login)
 
+    def test_only_an_explicit_complete_gateway_dependency_set_enables_the_new_image(self):
+        workers = ["rpt-advanced-" + name + "-gateway" for name in ("asl", "echolink", "phone", "webrtc")]
+        deps = ", ".join(name + " (>= 0.1.0~alpha1-1)" for name in workers)
+        with patch.object(inputs.subprocess, "check_output") as query:
+            query.return_value = "libsofia-sip-ua0, librptadv-product3 (= 0.1.0~alpha36-1)"
+            self.assertFalse(inputs.required_providers("rpt-advanced", "controller.deb"))
+            query.return_value = deps
+            self.assertEqual(inputs.required_providers("rpt-advanced", "controller.deb"), inputs.OWNERS["rpt-advanced"])
+            for partial in (workers[0], deps + " | alternative"):
+                query.return_value = partial
+                with self.assertRaisesRegex(ValueError, "incomplete"):
+                    inputs.required_providers("rpt-advanced", "controller.deb")
+
+    def test_product_selects_media_and_catalog_only_when_required(self):
+        with patch.object(inputs.subprocess, "check_output") as query:
+            query.return_value = "rpt-advanced-defaults (>= 1.0.0-1), libopus0"
+            self.assertEqual(inputs.required_providers("librptadv-product3", "product.deb"), set())
+            query.return_value += ", rpt-advanced-lang-en-us (>= 1.0.0-1), rpt-advanced-lang-en-us (<< 2~)"
+            self.assertEqual(inputs.required_providers("librptadv-product3", "product.deb"), {inputs.CATALOG})
+            query.return_value += ", librptadvmedia1 (>= 0.1.0~alpha2-1)"
+            self.assertEqual(inputs.required_providers("librptadv-product3", "product.deb"),
+                             {inputs.CATALOG, "librptadvmedia1"})
+            self.assertIn("cpeter1207/librptadvmedia", inputs.read_json(ROOT / "inputs/components.json"))
+
+    def test_gateway_runtimes_and_catalog_keep_their_own_sources(self):
+        publishers = {
+            "rpt-advanced-asl-gateway": ["rpt-advanced-asl-gateway", "librptadv-gateway-pcm1"],
+            "rpt-advanced-echolink-gateway": ["rpt-advanced-echolink-gateway"],
+            "rpt-advanced-phone-gateway": ["rpt-advanced-phone-gateway"],
+            "rpt-advanced-webrtc-gateway": ["rpt-advanced-webrtc-gateway"],
+            "rptadv-sip-adapter": ["librptadv-sip-adapter2"],
+            "rpt-advanced-lang-en-us": ["rpt-advanced-lang-en-us"],
+        }
+        partials = []
+        for name, packages in publishers.items():
+            repo = "cpeter1207/" + name
+            partials.append((repo, {"packages": [{"package": p} for p in packages + [packages[0] + "-dbgsym"]],
+                                    "sources": {repo: {"url": repo}}}))
+        inventory = inputs.read_json(ROOT / "inputs/components.json")
+        for repo, _ in partials:
+            self.assertEqual(inventory.count(repo), 1)
+        result = release.combine(partials)
+        selected = {row["package"]: result["sources"][row["source"]]["url"] for row in result["packages"]}
+        for name, packages in publishers.items():
+            for package in packages:
+                self.assertEqual(selected.get(package), "cpeter1207/" + name)
+            self.assertNotIn(packages[0] + "-dbgsym", selected)
+        self.assertEqual(selected["libsofia-sip-ua0"].split("/")[-1], "rpt_advanced-0.1.0-alpha36.tar.gz")
+        self.assertFalse(any(inputs.asterisk_package(name) for name in selected))
+
     def test_standalone_image_excludes_the_optional_asterisk_adapter(self):
         controller = "cpeter1207/rpt_advanced"
         rows = self.manifest()["packages"][:2]
@@ -1426,7 +1507,7 @@ class ImageInputs(unittest.TestCase):
         }
 
         def select(repository, tag):
-            self.assertEqual(tag, pins[controller] if repository == controller else None)
+            self.assertEqual(tag, requested["tag"] if repository == requested["repository"] else None)
             return {
                 "tag_name": pins[repository],
                 "published_at": "2026-12-03T00:00:00Z",
@@ -1439,6 +1520,10 @@ class ImageInputs(unittest.TestCase):
 
         def fetch(url, digest, target, *, wrong_tag=None, wrong_source=False):
             self.assertEqual(digest, "a" * 64)
+            if url.endswith(".deb"):
+                self.assertIn(url, {item["url"] for item in manifest["packages"] if item["package"] in inputs.OWNERS})
+                target.write_bytes(b"controller")
+                return
             repository = next(repo for repo in pins if url.startswith(f"https://github.com/{repo}/"))
             base = f"https://github.com/{repository}/releases/download/{pins[repository]}"
             rows = [row for row in manifest["packages"] if row["url"].startswith(f"https://github.com/{repository}/")]
@@ -1457,8 +1542,12 @@ class ImageInputs(unittest.TestCase):
                 },
             }), encoding="utf-8")
 
-        with patch.object(release, "select_release", select), patch.object(release, "fetch_verified", fetch):
-            packages, cohort = release.resolve(list(pins), requested)
+        with (patch.object(release, "select_release", select), patch.object(release, "fetch_verified", fetch),
+              patch.object(release, "required_providers", return_value=set()) as external):
+            publishers = [*sorted(release.EXTERNAL_REPOS), *pins]
+            packages, cohort = release.resolve(publishers, requested)
+            self.assertEqual(external.call_count, 2)
+            self.assertFalse(release.EXTERNAL_REPOS.intersection(cohort))
             self.assertEqual(cohort[controller]["tag"], "v0.1.0")
             self.assertEqual(cohort[console]["tag"], "v0.2.0")
             self.assertEqual(cohort[defaults]["tag"], "v1.0.0")
@@ -1475,6 +1564,40 @@ class ImageInputs(unittest.TestCase):
             })
             with self.assertRaisesRegex(ValueError, "digest mismatch"):
                 release.resolve(list(pins), dict(requested, manifest_sha256="b" * 64))
+            with patch.dict(requested, repository=publishers[0]), self.assertRaisesRegex(ValueError, "inactive"):
+                release.resolve(publishers, requested)
+            external.side_effect = lambda name, binary: inputs.OWNERS[name]
+            with self.assertRaisesRegex(ValueError, "missing provider publisher"):
+                release.resolve(list(pins), requested)
+            pins.update(dict.fromkeys(release.EXTERNAL_REPOS, "v1.0.0"))
+            with self.assertRaisesRegex(ValueError, "incomplete provider selection"):
+                release.resolve(publishers, requested)
+            for name in sorted(inputs.EXTERNAL_PACKAGES):
+                manifest["packages"].append({
+                    "package": name, "version": inputs.PROVIDERS[name][1],
+                    "architecture": "all" if name == inputs.CATALOG else "arm64", "sha256": "b" * 64,
+                    "url": inputs.PUBLIC_RELEASES[name] + "v1.0.0/" + name + ".deb",
+                })
+            combined, cohort = release.resolve(publishers, requested)
+            self.assertEqual(set(cohort), set(publishers))
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "packages.json"
+                path.write_text(json.dumps(combined))
+                validate_release_manifest(path)
+                self.assertEqual(set(inputs.pinned_packages(combined["packages"])) - set(inputs.MINIMUM),
+                                 set(inputs.PROVIDERS))
+                for name, key, value in (
+                    ("rpt-advanced-webrtc-gateway", "version", "0.1.0~alpha2-1"),
+                    ("librptadv-sip-adapter2", "version", "0.1.0~alpha1-1"),
+                    (inputs.CATALOG, "version", "2.0.0-1"),
+                    (inputs.CATALOG, "architecture", "arm64"),
+                    ("rpt-advanced-phone-gateway", "source", "sofia"),
+                ):
+                    row = next(item for item in combined["packages"] if item["package"] == name)
+                    with self.subTest(name=name, key=key), patch.dict(row, {key: value}):
+                        path.write_text(json.dumps(combined))
+                        with self.assertRaisesRegex(ValueError, name):
+                            validate_release_manifest(path)
 
         with patch.object(release, "select_release", select):
             for overrides, error in (

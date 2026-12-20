@@ -204,10 +204,11 @@ def snapshot():
     if (image.MANAGEMENT / "enabled").is_file():
         require(owner == inputs.MANAGEMENT, "unexpected management package owner")
         extra["management"] = management_state()
-    packages = set(inputs.MINIMUM).difference(inputs.API_PACKAGES)
+    optional = (*inputs.API_PACKAGES, *inputs.PROVIDERS)
+    packages = set(inputs.MINIMUM).difference(optional)
     if owner != inputs.MANAGEMENT:
         packages.remove(inputs.MANAGEMENT)
-    pins = versions(packages, optional=inputs.API_PACKAGES)
+    pins = versions(packages, optional=optional)
     old = dict(pin.split("=", 1) for pin in pins)
     station = old["rpt-advanced"]
     require(subprocess.run(["dpkg", "--compare-versions", station, "lt", inputs.SPLIT_STATION]).returncode == 0,
@@ -242,7 +243,8 @@ def snapshot():
         "keys": keys,
         "ca": ca_digest(),
         "helper_owner": owner,
-        "versions": pins,
+        "versions": [pin for pin in pins if pin.partition("=")[0] not in inputs.PROVIDERS],
+        "provider_versions": [pin for pin in pins if pin.partition("=")[0] in inputs.PROVIDERS],
         "external_api": selected,
         **extra,
     }
@@ -261,8 +263,12 @@ def verify_original(previous, *, stopped=False, wait=False):
                 if not remaining:
                     raise
                 time.sleep(1)
+    current = {**snapshot(), "active_revision": revision}
+    # Checkpoints made before gateway extraction never recorded these versions.
+    if "provider_versions" not in previous:
+        current.pop("provider_versions", None)
     require(
-        previous == {**snapshot(), "active_revision": revision},
+        previous == current,
         "original revision, package, store or trust identity changed",
     )
 
@@ -319,9 +325,10 @@ def configure(identity, service, nginx, accounts, watchdog):
 
 def verify_cache(packages, cache=Path("/var/cache/apt/archives")):
     """Confirm APT downloaded the selected release even with another source enabled."""
+    minimum = inputs.pinned_packages(packages)
     for item in packages:
         name, version = item["package"], item["version"]
-        if name not in inputs.MINIMUM:
+        if name not in minimum:
             continue
         filename = f"{name}_{version.replace(':', '%3a')}_{item['architecture']}.deb"
         path = cache / filename
@@ -332,6 +339,7 @@ def verify_cache(packages, cache=Path("/var/cache/apt/archives")):
         with path.open("rb") as stream:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
         require(digest == item["sha256"], f"wrong cached candidate: {name}")
+        inputs.check_providers(name, path, minimum)
 
 
 def stage(manifest):
@@ -471,7 +479,7 @@ def migrate(manifest):
             require(management_state() == checkpoint["management"], "management state changed")
     helper(inputs.MANAGEMENT)
     require(
-        sorted(versions(inputs.MINIMUM)) == sorted(pins),
+        sorted(versions(inputs.pinned_packages(manifest["packages"]))) == sorted(pins),
         "installed cohort differs from release",
     )
     # Both package accounts now exist. Migration activates without a reboot,

@@ -69,6 +69,9 @@ in_vm python3 -I /run/rpt-verify.py verify-signed /usr/local/share/doc/rpt-advan
 in_vm env LC_ALL=C apt-get --simulate --no-remove install "${archive_packages[@]}" 2>>"$logs/smoke-apt.log" |
     tee "$work/upgrade-plan" >>"$logs/smoke-apt.log"
 python3 -B "$repo/scripts/inputs.py" verify-plan "$manifest" "$work/upgrade-plan"
+in_vm env LC_ALL=C apt-get --simulate -o DPkg::Lock::Timeout=60 -o Dpkg::Options::=--force-confold --with-new-pkgs -y upgrade \
+    2>>"$logs/smoke-apt.log" | tee "$work/first-boot-plan" >>"$logs/smoke-apt.log"
+python3 -B "$repo/scripts/inputs.py" verify-plan "$manifest" "$work/first-boot-plan"
 
 stage='install generic kernel into disposable guest'
 in_vm apt-get install -y --no-install-recommends linux-image-arm64 >"$logs/smoke-kernel.log" 2>&1

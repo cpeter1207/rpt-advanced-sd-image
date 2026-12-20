@@ -185,6 +185,18 @@ bash scripts/smoke-image.sh .output/result/rpt-advanced-pi-arm64.img .output/smo
 
 Release package manifests contain a `packages` array of `package`, `version`, `architecture`, `url`, `sha256`, and `source`. Each source identifier indexes a `sources` object with the corresponding source archive's `url` and `sha256`. The installer validates every binary against the digest and its actual Debian control metadata. The console and watchdog packages come from public releases of `cpeter1207/rpt-advanced-web-console` and `cpeter1207/rpt-advanced-watchdog`.
 
+The resolver reads the verified Standalone package's Debian dependencies.
+The alpha36 image keeps its original package selection. A controller that
+requires all four gateway services selects the AllStarLink, EchoLink, Phone
+and WebRTC releases together with gateway PCM, SIP and Sofia. Product's
+own dependencies select the media library and en-US catalog independently.
+Partial gateway dependencies and release events for inactive
+components fail before image construction. If the controller no longer
+bundles Sofia, `inputs/sofia.json` identifies the runtime and matching
+source from the original release. The image and migration checks require
+exact signed versions for this set. Later compatible 1.x catalog updates
+can be installed independently through APT.
+
 The Standalone image excludes the Asterisk application and its control
 adapter. Automatic resolution filters them out. A supplied image manifest
 containing either package fails validation. Before booting the disposable
