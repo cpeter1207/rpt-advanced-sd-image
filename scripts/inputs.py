@@ -17,6 +17,27 @@ UPSTREAM = Path(__file__).resolve().parents[1] / "inputs/upstream.json"
 MANAGEMENT = "rpt-advanced-management"
 API = "rpt-advanced-api"
 API_PACKAGES = (API, "librptadvstatus1", "librptadvcontrollerapi1")
+# Optional on the original rollback card, pinned together on the new image.
+GATEWAY_PACKAGES = {
+    "rpt-advanced-asl-gateway": ("rpt-advanced-asl-gateway", "0.1.0~alpha3-1"),
+    "rpt-advanced-echolink-gateway": ("rpt-advanced-echolink-gateway", "0.1.0~alpha2-1"),
+    "rpt-advanced-phone-gateway": ("rpt-advanced-phone-gateway", "0.1.0~alpha2-1"),
+    "rpt-advanced-webrtc-gateway": ("rpt-advanced-webrtc-gateway", "0.1.0~alpha3-1"),
+    "librptadv-gateway-pcm1": ("rpt-advanced-asl-gateway", "0.1.0~alpha3-1"),
+    "librptadv-sip-adapter2": ("rptadv-sip-adapter", "0.1.0~alpha3-1"),
+    "libsofia-sip-ua0": ("rpt_advanced", "1.13.19-0"),
+}
+CATALOG = "rpt-advanced-lang-en-us"
+SOFIA = "libsofia-sip-ua0"
+PRODUCT_PACKAGES = {
+    CATALOG: (CATALOG, "1.0.0-1"),
+    "librptadvmedia1": ("librptadvmedia", "0.1.0~alpha2-1"),
+}
+PROVIDERS = GATEWAY_PACKAGES | PRODUCT_PACKAGES
+GATEWAY_WORKERS = {name for name in GATEWAY_PACKAGES if name.endswith("-gateway")}
+OWNERS = {"rpt-advanced": GATEWAY_PACKAGES.keys() - {SOFIA}, "librptadv-product3": PRODUCT_PACKAGES.keys()}
+EXTERNAL_PUBLISHERS = {name: f"cpeter1207/{repo}" for name, (repo, _) in PROVIDERS.items() if name != SOFIA}
+EXTERNAL_PACKAGES = EXTERNAL_PUBLISHERS.keys()
 # The standalone package depends on the same binary version for all of these.
 STATION_PACKAGES = (
     "rpt-advanced", "rpt-advanced-cli", "librptadv-product3",
@@ -45,6 +66,8 @@ COHORT = {
     "rpt-advanced-watchdog": "all",
 }
 PUBLIC_RELEASES = {
+    **{name: f"https://github.com/cpeter1207/{repo}/releases/download/"
+       for name, (repo, _) in PROVIDERS.items()},
     API: "https://github.com/cpeter1207/rpt-advanced-api/releases/download/",
     "librptadvstatus1": "https://github.com/cpeter1207/librptadvstatus/releases/download/",
     "librptadvcontrollerapi1": "https://github.com/cpeter1207/librptadvcontrollerapi/releases/download/",
@@ -94,12 +117,43 @@ def asterisk_package(name):
     return name == "app-rpt-advanced" or name.startswith("librptadv-control-asterisk-adapter")
 
 
-def check_cohort(versions):
+def required_providers(owner, binary):
+    """Select the external runtime packages declared by this verified .deb."""
+    depends = subprocess.check_output(["dpkg-deb", "--field", binary, "Depends"], text=True)
+    declared = set()
+    for group in depends.split(","):
+        choices = {term.strip().split()[0].split(":")[0] for term in group.split("|") if term.strip()}
+        if choices & OWNERS[owner]:
+            require(len(choices) == 1, "incomplete mandatory provider dependencies")
+            declared.update(choices)
+    if owner == "rpt-advanced" and declared:
+        require(GATEWAY_WORKERS <= declared, "incomplete mandatory gateway dependencies")
+        return OWNERS[owner]
+    return declared
+
+
+def check_providers(name, binary, minimum):
+    if name in OWNERS:
+        require(required_providers(name, binary) == OWNERS[name] & minimum.keys(),
+                f"provider selection disagrees with {name}")
+
+
+def pinned_packages(packages):
+    selected = {item["package"] for item in packages} & EXTERNAL_PACKAGES
+    if selected & GATEWAY_PACKAGES.keys():
+        selected.update(GATEWAY_PACKAGES)
+    return MINIMUM | {name: PROVIDERS[name][1] for name in sorted(selected)}
+
+
+def check_cohort(versions, minimum):
     """Only install releases that agree on the sole HTTPS owner."""
-    for name, floor in MINIMUM.items():
+    for name, floor in minimum.items():
         require(subprocess.run(["dpkg", "--compare-versions", versions[name], "ge", floor],
                                check=False).returncode == 0,
-                f"{name} is older than the separate API cohort")
+                f"{name} is below the image minimum")
+    if CATALOG in minimum:
+        require(subprocess.run(["dpkg", "--compare-versions", versions[CATALOG], "lt", "2~"],
+                               check=False).returncode == 0, f"incompatible catalog: {CATALOG}")
     for name in STATION_PACKAGES[1:]:
         require(versions[name] == versions["rpt-advanced"], f"{name} must match rpt-advanced")
 
@@ -162,7 +216,7 @@ def validate_release_manifest(path, *, component=None):
             require(prefix, f"{name} has no approved public release publisher")
             require(item["url"].startswith(prefix),
                     f"{name} must come from its public release repository")
-        if name in (MANAGEMENT, API):
+        if name in (MANAGEMENT, API) or name in PROVIDERS:
             source = sources[item["source"]]["url"]
             base = item["url"].rsplit("/", 1)[0]
             require(re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9.]+)?",
@@ -176,9 +230,11 @@ def validate_release_manifest(path, *, component=None):
         names[name] = item["architecture"]
         assets.add(asset)
     if not component:
-        for name, architecture in COHORT.items():
+        minimum = pinned_packages(packages)
+        required = COHORT | {name: "all" if name == CATALOG else "arm64" for name in minimum.keys() & PROVIDERS.keys()}
+        for name, architecture in required.items():
             require(names.get(name) == architecture, f"missing required {architecture} package: {name}")
-        check_cohort({item["package"]: item["version"] for item in packages})
+        check_cohort({item["package"]: item["version"] for item in packages}, minimum)
     return manifest
 
 
@@ -189,10 +245,11 @@ def verify_archive_versions(packages, listing):
         if len(columns) == 3 and columns[2] == APT_INDEX:
             name, version, _ = columns
             indexed.setdefault(name, []).append(version)
+    minimum = pinned_packages(packages)
     missing = []
     for item in packages:
         name, installed = item["package"], item["version"]
-        if name in MINIMUM:
+        if name in minimum:
             if installed not in indexed.get(name, ()):
                 missing.append(f"{name} (= {installed})")
             continue
@@ -241,9 +298,10 @@ def signed_candidates(manifest):
              and fields[0] == uri and fields[2] == "yes"]
     require(len(paths) == 1, "missing or ambiguous signed project index")
     index = output("/usr/lib/apt/apt-helper", "cat-file", paths[0])
-    packages = [item for item in manifest["packages"] if item["package"] in MINIMUM]
+    minimum = pinned_packages(manifest["packages"])
+    packages = [item for item in manifest["packages"] if item["package"] in minimum]
     candidates = {}
-    for name in MINIMUM:
+    for name in minimum:
         policy = output("apt-cache", "policy", name)
         match = re.search(r"^  Candidate: (\S+)$", policy, re.MULTILINE)
         if match:
@@ -252,36 +310,47 @@ def signed_candidates(manifest):
     return [f"{item['package']}={item['version']}" for item in packages]
 
 
+def project_runtime(name):
+    # Old adapters can otherwise satisfy a dependency missing from a fresh image.
+    return name.startswith("librptadv") or name in EXTERNAL_PACKAGES
+
+
 def check_install_plan(packages, plan, *, clean=False):
     """Check APT's actual selections, including packages added through dependencies."""
     expected = {item["package"]: item["version"] for item in packages}
-    planned = set()
+    minimum = pinned_packages(packages)
+    planned = {}
     for line in plan.splitlines():
+        require(not line.startswith(("Remv ", "Purg ")), "unexpected package removal")
         if not line.startswith("Inst "):
             continue
         # LC_ALL=C apt-get --simulate emits "Inst name[:arch] [old] (new ...)".
         match = re.match(r"Inst ([^ :]+)(?::\S+)? (?:\[[^]]+\] )?\(([^ )]+)", line)
         require(match, "unrecognized APT install line")
         name, version = match.groups()
+        target = line.split()[1]
+        require(target not in planned, f"duplicate APT selection: {target}")
+        planned[target] = version
         require(not asterisk_package(name), f"Standalone would install Asterisk package: {name}")
+        require(name in expected or not project_runtime(name), f"unlisted project runtime: {name}")
         if name in expected:
             floor = expected[name]
-            if name in MINIMUM:
+            if name in minimum:
                 require(version == floor, f"wrong signed selection for {name}")
             else:
                 require(subprocess.run(["dpkg", "--compare-versions", version, "ge", floor],
                                        check=False).returncode == 0, f"older selection for {name}")
-            planned.add(name)
     if clean:
-        missing = sorted(expected.keys() - planned)
+        missing = sorted(expected.keys() - {target.partition(":")[0] for target in planned})
         require(not missing, f"missing from clean Standalone transaction: {', '.join(missing)}")
+    return planned
 
 
 def verify_clean_install(manifest, pins, status=Path("/var/lib/dpkg/status")):
     """Resolve the signed Standalone cohort without help from installed project packages."""
     project = {item["package"] for item in manifest["packages"]}
     # Keep the upgrade policy for other manifest packages, including shipped defaults.
-    targets = [*pins, *sorted(project.difference(MINIMUM))]
+    targets = [*pins, *sorted(project.difference(pinned_packages(manifest["packages"])))]
     with TemporaryDirectory() as directory:
         isolated = Path(directory) / "status"
         with isolated.open("w", encoding="utf-8") as stream:
@@ -291,7 +360,7 @@ def verify_clean_install(manifest, pins, status=Path("/var/lib/dpkg/status")):
                 require(name and fields["Status"], "missing package name or status in dpkg database")
                 require(not asterisk_package(name) or fields["Status"].endswith((" config-files", " not-installed")),
                         f"Asterisk package installed on Standalone image: {name}")
-                if name not in project:
+                if name not in project and not project_runtime(name):
                     stream.write(paragraph + "\n\n")
         plan = subprocess.check_output(
             ["apt-get", "--simulate", "--no-remove", "--no-install-recommends",
@@ -323,13 +392,15 @@ def fetch_verified(url, sha256, target):
 
 def fetch_packages(manifest, directory):
     directory.mkdir(exist_ok=False)
+    verified_sources = set()
     for item in manifest["packages"]:
         name = item["package"]
-        if name in (MANAGEMENT, API):
+        if (name in (MANAGEMENT, API) or name in PROVIDERS) and item["source"] not in verified_sources:
             # A private or missing source archive must also block distribution.
             source = manifest["sources"][item["source"]]
             with TemporaryDirectory() as work:
                 fetch_verified(source["url"], source["sha256"], Path(work) / "source")
+            verified_sources.add(item["source"])
         target = directory / Path(urlsplit(item["url"]).path).name
         fetch_verified(item["url"], item["sha256"], target)
         for field in ("package", "version", "architecture"):
@@ -337,6 +408,7 @@ def fetch_packages(manifest, directory):
                 ["dpkg-deb", "--field", target, field.capitalize()], text=True
             ).strip()
             require(output == item[field], f"package {name} has unexpected {field}")
+        check_providers(name, target, pinned_packages(manifest["packages"]))
 
 
 def main():

@@ -248,6 +248,21 @@ class ManagementSmoke(unittest.TestCase):
 
 
 class FirstBootApt(unittest.TestCase):
+    @staticmethod
+    def install_plan(pins):
+        return "".join(f"Inst {name} ({version} project)\n" for name, version in
+                       (pin.split("=", 1) for pin in pins))
+
+    def test_checkpoint_publication_cannot_replace_an_existing_record(self):
+        with tempfile.TemporaryDirectory() as directory:
+            record = Path(directory) / "pre-gateways.json"
+            provision.put_json(record, {"revision": "original"}, create_only=True)
+            initial = record.read_bytes()
+            with self.assertRaises(FileExistsError):
+                provision.put_json(record, {"revision": "later"}, create_only=True)
+            self.assertEqual(record.read_bytes(), initial)
+            self.assertEqual(record.stat().st_mode & 0o777, 0o600)
+
     def test_bootstrap_requires_a_new_image_marker_even_with_old_identity(self):
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory)
@@ -339,6 +354,13 @@ class FirstBootApt(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "helper owner"):
                     migration.snapshot()
                 owner = MANAGEMENT
+                old_checkpoint = {**record, "active_revision": "before"}
+                del old_checkpoint["provider_versions"]
+                packages[inputs.SOFIA] = "1.13.19-0"
+                migration.verify_original(old_checkpoint, stopped=True)
+                with self.assertRaisesRegex(ValueError, "changed"):
+                    migration.verify_original({**record, "active_revision": "before"}, stopped=True)
+                del packages[inputs.SOFIA]
                 packages[inputs.API] = "0.1.0~alpha1-1"
                 staged = migration.snapshot()
                 self.assertFalse(staged["external_api"])
@@ -352,6 +374,9 @@ class FirstBootApt(unittest.TestCase):
                     with patch.dict(packages, {name: changed}), self.assertRaisesRegex(ValueError, message):
                         migration.snapshot()
                 with patch.dict(packages, inputs.MINIMUM), self.assertRaisesRegex(ValueError, "already"):
+                    migration.snapshot()
+                future = dict.fromkeys(CONTROLLER_DEBS, "0.2.0-1")
+                with patch.dict(packages, future), self.assertRaisesRegex(ValueError, "unsupported original"):
                     migration.snapshot()
                 (root / "enabled").touch()
                 with self.assertRaisesRegex(ValueError, "management ingress"):
@@ -489,6 +514,44 @@ class FirstBootApt(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "changed"):
                     migration.verify_original({**selected, "active_revision": "original"})
 
+                # Keep the alpha35 record when the enrolled API image is cloned again.
+                (root / "pre-api.json").write_text("retained")
+                versions.return_value = [f"{name}={version}" for name, version in inputs.MINIMUM.items()]
+                for name in ("station-probe", "station-recovery"):
+                    (root / name).touch()
+                self.assertEqual(migration.checkpoint_path(), root / "pre-gateways.json")
+                expected = {**migration.snapshot(), "active_revision": "original"}
+                self.assertTrue(expected["api_required"])
+                self.assertFalse(expected["external_api"])
+                migration.verify_original(expected)
+                self.assertEqual((root / "pre-api.json").read_text(), "retained")
+                with self.assertRaisesRegex(ValueError, "changed"):
+                    migration.verify_original({k: v for k, v in expected.items() if k != "provider_versions"})
+                versions.return_value.append("rpt-advanced-phone-gateway=0.1.0~alpha2-1")
+                with self.assertRaisesRegex(ValueError, "changed"):
+                    migration.verify_original(expected)
+                (root / "external-api").touch()
+                with self.assertRaisesRegex(ValueError, "external API"):
+                    migration.snapshot()
+                (root / "external-api").unlink()
+                for missing in ("station-probe", "station-recovery", "enabled"):
+                    (root / missing).unlink()
+                    with self.subTest(missing=missing), self.assertRaisesRegex(ValueError, "enrolled"):
+                        migration.snapshot()
+                    (root / missing).touch()
+                for missing in inputs.API_PACKAGES:
+                    pins = versions.return_value
+                    versions.return_value = [pin for pin in pins if not pin.startswith(missing + "=")]
+                    with self.subTest(missing=missing), self.assertRaisesRegex(ValueError, "API"):
+                        migration.snapshot()
+                    versions.return_value = pins
+                versions.return_value = [
+                    "rpt-advanced-watchdog=0.1.0~alpha3-1" if pin.startswith("rpt-advanced-watchdog=")
+                    else pin for pin in versions.return_value
+                ]
+                with self.assertRaisesRegex(ValueError, "watchdog"):
+                    migration.snapshot()
+
     def test_migration_preserves_local_settings_and_rejects_an_identity_mismatch(self):
         import migrate_image
 
@@ -524,10 +587,11 @@ class FirstBootApt(unittest.TestCase):
         import migrate_image
 
         pins = [f"{name}={version}" for name, version in inputs.MINIMUM.items()]
-        with patch.object(migrate_image, "run") as run, patch.object(
-                inputs, "signed_candidates", return_value=pins) as check:
-            run.return_value.stdout = ""
-            migrate_image.stage({"packages": []})
+        manifest = {"packages": [{"package": name, "version": version} for name, version in inputs.MINIMUM.items()]}
+        with (patch.object(migrate_image, "run") as run, patch.object(migrate_image, "verify_cache"),
+              patch.object(inputs, "signed_candidates", return_value=pins) as check):
+            run.return_value.stdout = self.install_plan(pins)
+            migrate_image.stage(manifest)
             check.assert_called_once()
             apt = [call.args for call in run.call_args_list]
             self.assertEqual(len(apt), 3)
@@ -541,12 +605,17 @@ class FirstBootApt(unittest.TestCase):
             run.reset_mock()
             run.return_value.stdout = "Inst app-rpt-advanced (0.1.0~alpha36-1 project [arm64])"
             with self.assertRaisesRegex(ValueError, "app-rpt-advanced"):
-                migrate_image.stage({"packages": []})
+                migrate_image.stage(manifest)
+            self.assertEqual(run.call_count, 2)
+            run.reset_mock()
+            run.return_value.stdout = self.install_plan(pins[:-1])
+            with self.assertRaisesRegex(ValueError, "missing"):
+                migrate_image.stage(manifest)
             self.assertEqual(run.call_count, 2)
             run.reset_mock()
             check.side_effect = ValueError("held")
             with self.assertRaisesRegex(ValueError, "held"):
-                migrate_image.stage({"packages": []})
+                migrate_image.stage(manifest)
             self.assertEqual(run.call_count, 1)
 
     def test_migration_rechecks_cached_debian_bytes_and_old_keys(self):
@@ -564,6 +633,27 @@ class FirstBootApt(unittest.TestCase):
                     migrate_image.verify_cache([item], cache)
             deb.write_bytes(b"selected")
             migrate_image.verify_cache([item], cache)
+            station = dict(item, package="rpt-advanced")
+            (cache / deb.name.replace(MANAGEMENT, "rpt-advanced")).write_bytes(b"selected")
+            lang = dict(item, package=inputs.CATALOG, architecture="all", version="1.0.0-1")
+            with patch.object(inputs, "required_providers", return_value=inputs.OWNERS["rpt-advanced"]):
+                with self.assertRaisesRegex(ValueError, "provider selection"):
+                    migrate_image.verify_cache([station], cache)
+            with patch.object(inputs, "required_providers", return_value=set()):
+                with self.assertRaisesRegex(ValueError, inputs.CATALOG):
+                    migrate_image.verify_cache([station, lang], cache)
+                (cache / f"{inputs.CATALOG}_1.0.0-1_all.deb").write_bytes(b"selected")
+                migrate_image.verify_cache([station, lang], cache)
+
+    def test_gateway_plan_rejects_extras_and_version_drift(self):
+        name = "rpt-advanced-phone-gateway"
+        row = {"package": name, "version": "0.1.0~alpha2-1"}
+        plan = f"Inst {name}:arm64 (0.1.0~alpha2-1 project [arm64])"
+        inputs.check_install_plan([row], plan, clean=True)
+        with self.assertRaisesRegex(ValueError, name):
+            inputs.check_install_plan([], plan)
+        with self.assertRaisesRegex(ValueError, name):
+            inputs.check_install_plan([row], plan.replace("alpha2", "alpha3"))
 
     def test_rollback_requires_original_identity_helper_keys_and_versions(self):
         import migrate_image
@@ -641,6 +731,7 @@ class FirstBootApt(unittest.TestCase):
             provision.write(root / "nginx", "include /usr/share/rpt-advanced/nginx/controller-server.conf;\n")
             provision.write(root / "accounts.env", "RPT_ADVANCED_ACCOUNT_OWNERS=first\n")
             pins = [f"{name}={version}" for name, version in inputs.MINIMUM.items()]
+            baseline = {"packages": [{"package": name, "version": version} for name, version in inputs.MINIMUM.items()]}
             with (
                 patch.multiple(migration, CHECKPOINT=root / "previous", NGINX=root / "nginx",
                                WATCHDOG=root / "watchdog", HTTP=root / "http", INSTALLED=root / "provision.py"),
@@ -648,29 +739,37 @@ class FirstBootApt(unittest.TestCase):
                                MANAGEMENT=root, SYSTEMD=root / "units", CREDENTIALS=keys),
                 patch.object(migration, "snapshot", return_value=checkpoint),
                 patch.object(migration, "active_revision", return_value="expected"),
+                patch.object(migration, "verify_cache"),
                 patch.object(migration, "run") as run,
                 patch.object(migration, "verify_activation") as verify,
-                patch.object(migration, "versions", return_value=pins),
+                patch.object(migration, "versions", side_effect=lambda names:
+                             ["rpt-advanced=0.1.0~alpha35-1"] if names == ("rpt-advanced",) else pins),
                 patch.object(migration, "helper") as owner,
                 patch.object(migration, "ca_digest", return_value="changed") as digest,
                 patch.object(inputs, "signed_candidates", return_value=pins),
                 patch.object(provision.os, "chown"), patch.object(provision.grp, "getgrnam"),
             ):
+                def respond(*args, **kwargs):
+                    if "--simulate" in args:
+                        return SimpleNamespace(stdout=self.install_plan(args[args.index("install") + 1:]))
+                    return run.return_value
+
+                run.side_effect = respond
                 run.return_value.stdout = "activating\n"
                 with self.assertRaisesRegex(ValueError, "renewal"):
-                    migration.migrate({"packages": []})
+                    migration.migrate(baseline)
                 self.assertNotIn("mask", [command.args[1] for command in run.call_args_list])
                 run.return_value.stdout = "inactive\n"
                 with self.assertRaisesRegex(ValueError, "CA changed"):
-                    migration.migrate({"packages": []})
+                    migration.migrate(baseline)
                 self.assertFalse((root / "enabled").exists())
                 verify.assert_not_called()
                 digest.return_value = "retained"
                 with patch.object(migration, "key_digests", return_value={store: "changed"}), \
                         self.assertRaisesRegex(ValueError, "store keys changed"):
-                    migration.migrate({"packages": []})
+                    migration.migrate(baseline)
                 self.assertFalse((root / "enabled").exists())
-                migration.migrate({"packages": []})
+                migration.migrate(baseline)
                 owner.assert_called_with(MANAGEMENT)
                 verify.assert_called_once_with("radio.local", "expected")
                 self.assertTrue((root / "enabled").is_file())
@@ -704,7 +803,7 @@ class FirstBootApt(unittest.TestCase):
                     patch.object(migration, "management_state", return_value=checkpoint["management"]),
                     patch.object(migration.image, "install_keys") as install,
                 ):
-                    migration.migrate({"packages": []})
+                    migration.migrate(baseline)
                     lease.return_value.__enter__.assert_called_once()
                     install.assert_not_called()
                 verify.assert_called_once_with("radio.local", "expected")
@@ -735,10 +834,10 @@ class FirstBootApt(unittest.TestCase):
                             self.assertTrue(marker.exists())
                         if args[:2] == ("systemctl", "start"):
                             self.assertFalse(marker.exists())
-                        return SimpleNamespace(stdout="inactive\n")
+                        return respond(*args, **kwargs)
 
                     run.side_effect = assert_passive
-                    migration.migrate({"packages": []})
+                    migration.migrate(baseline)
                 calls = [call.args for call in run.call_args_list]
                 stop = next(i for i, args in enumerate(calls) if args[1] == "mask")
                 self.assertIn("rpt-advanced-api.service", calls[stop])
@@ -751,6 +850,60 @@ class FirstBootApt(unittest.TestCase):
                     self.assertIn(("systemctl", "show", "--property=ActiveState", "--value", unit + ".service"),
                                   calls[install:unmask])
                 self.assertFalse(marker.exists())
+
+                # The alpha36 API is active without the retired selector. Pause
+                # it during the package handoff and retain the older checkpoint.
+                previous = (root / "pre-api.json").read_bytes()
+                checkpoint.update(external_api=False, api_required=True, versions=pins.copy(), provider_versions=[])
+                provision.put_json(root / "pre-gateways.json", {**checkpoint, "active_revision": "expected"})
+                target = {**inputs.MINIMUM, **{name: floor for name, (_, floor) in inputs.GATEWAY_PACKAGES.items()}}
+                target.update(dict.fromkeys(inputs.STATION_PACKAGES, "0.1.0~alpha37-1"))
+                manifest = {"packages": [{"package": name, "version": version} for name, version in target.items()]}
+                updated = [f"{name}={version}" for name, version in target.items()]
+                run.reset_mock()
+                run.side_effect = None
+                verify.reset_mock()
+                with (
+                    patch.object(migration, "management_lease"),
+                    patch.object(migration, "management_state", return_value=checkpoint["management"]),
+                    patch.object(migration, "versions", side_effect=lambda names:
+                                 pins if names == ("rpt-advanced",) else updated),
+                    patch.object(inputs, "signed_candidates", return_value=updated),
+                ):
+                    for invalid in (manifest["packages"][:-1], [
+                        {**item, "version": inputs.SPLIT_STATION} if item["package"] == "rpt-advanced"
+                        else item for item in manifest["packages"]
+                    ]):
+                        with self.assertRaisesRegex(ValueError, "gateway"):
+                            migration.migrate({"packages": invalid})
+                    run.assert_not_called()
+                    run.return_value.stdout = "inactive\n"
+
+                    def changed_plan(*args, **kwargs):
+                        result = respond(*args, **kwargs)
+                        if "--simulate" in args and "--no-download" in args:
+                            result.stdout += "Inst libexample1 (1.0 Debian)\n"
+                        return result
+
+                    run.side_effect = changed_plan
+                    with self.assertRaisesRegex(ValueError, "plan changed"):
+                        migration.migrate(manifest)
+                    self.assertNotIn((*migration.APT, "--no-download", "install", *updated),
+                                     [c.args for c in run.call_args_list])
+                    run.reset_mock()
+                    run.side_effect = respond
+                    migration.migrate(manifest)
+                calls = [call.args for call in run.call_args_list]
+                unit = "rpt-advanced-api.service"
+                stop = calls.index(("systemctl", "mask", "--runtime", "--now", *paused, unit))
+                install = calls.index((*migration.APT, "--no-download", "install", *updated))
+                resume = calls.index(("systemctl", "unmask", "--runtime", *paused, unit))
+                self.assertIn(("systemctl", "is-active", "--quiet", unit), calls[:stop])
+                self.assertLess(stop, install)
+                self.assertLess(install, resume)
+                self.assertFalse(marker.exists())
+                self.assertEqual((root / "pre-api.json").read_bytes(), previous)
+                verify.assert_called_once_with("radio.local", "expected")
 
     def test_partially_activated_api_stops_migration(self):
         import migrate_image as migration
@@ -800,6 +953,9 @@ class FirstBootApt(unittest.TestCase):
     def test_update_and_upgrade_are_retried_then_skipped_after_completion(self):
         update = "-o APT::Update::Error-Mode=any update"
         upgrade = "-o DPkg::Lock::Timeout=60 -o Dpkg::Options::=--force-confold --with-new-pkgs -y upgrade"
+        smoke = (ROOT / "scripts/smoke-image.sh").read_text()
+        self.assertIn(f"apt-get --simulate {upgrade}", smoke)
+        self.assertIn('verify-plan "$manifest" "$work/first-boot-plan"', smoke)
         helper = ROOT / "overlay/usr/local/libexec/rpt-advanced-image/first-boot-apt"
         for failed_step, first_calls in (("update", [update]), ("upgrade", [update, upgrade])):
             with self.subTest(failed_step=failed_step), tempfile.TemporaryDirectory() as directory:
@@ -1334,6 +1490,56 @@ class ImageInputs(unittest.TestCase):
         for step in ("/api/v1/management/", "rpt:operations", "create_backup", "X-CSRF-Token"):
             self.assertIn(step, login)
 
+    def test_only_an_explicit_complete_gateway_dependency_set_enables_the_new_image(self):
+        workers = ["rpt-advanced-" + name + "-gateway" for name in ("asl", "echolink", "phone", "webrtc")]
+        deps = ", ".join(name + " (>= 0.1.0~alpha1-1)" for name in workers)
+        with patch.object(inputs.subprocess, "check_output") as query:
+            query.return_value = "libsofia-sip-ua0, librptadv-product3 (= 0.1.0~alpha36-1)"
+            self.assertFalse(inputs.required_providers("rpt-advanced", "controller.deb"))
+            query.return_value = deps
+            self.assertEqual(inputs.required_providers("rpt-advanced", "controller.deb"), inputs.OWNERS["rpt-advanced"])
+            for partial in (workers[0], deps + " | alternative"):
+                query.return_value = partial
+                with self.assertRaisesRegex(ValueError, "incomplete"):
+                    inputs.required_providers("rpt-advanced", "controller.deb")
+
+    def test_product_selects_media_and_catalog_only_when_required(self):
+        with patch.object(inputs.subprocess, "check_output") as query:
+            query.return_value = "rpt-advanced-defaults (>= 1.0.0-1), libopus0"
+            self.assertEqual(inputs.required_providers("librptadv-product3", "product.deb"), set())
+            query.return_value += ", rpt-advanced-lang-en-us (>= 1.0.0-1), rpt-advanced-lang-en-us (<< 2~)"
+            self.assertEqual(inputs.required_providers("librptadv-product3", "product.deb"), {inputs.CATALOG})
+            query.return_value += ", librptadvmedia1 (>= 0.1.0~alpha2-1)"
+            self.assertEqual(inputs.required_providers("librptadv-product3", "product.deb"),
+                             {inputs.CATALOG, "librptadvmedia1"})
+            self.assertIn("cpeter1207/librptadvmedia", inputs.read_json(ROOT / "inputs/components.json"))
+
+    def test_gateway_runtimes_and_catalog_keep_their_own_sources(self):
+        publishers = {
+            "rpt-advanced-asl-gateway": ["rpt-advanced-asl-gateway", "librptadv-gateway-pcm1"],
+            "rpt-advanced-echolink-gateway": ["rpt-advanced-echolink-gateway"],
+            "rpt-advanced-phone-gateway": ["rpt-advanced-phone-gateway"],
+            "rpt-advanced-webrtc-gateway": ["rpt-advanced-webrtc-gateway"],
+            "rptadv-sip-adapter": ["librptadv-sip-adapter2"],
+            "rpt-advanced-lang-en-us": ["rpt-advanced-lang-en-us"],
+        }
+        partials = []
+        for name, packages in publishers.items():
+            repo = "cpeter1207/" + name
+            partials.append((repo, {"packages": [{"package": p} for p in packages + [packages[0] + "-dbgsym"]],
+                                    "sources": {repo: {"url": repo}}}))
+        inventory = inputs.read_json(ROOT / "inputs/components.json")
+        for repo, _ in partials:
+            self.assertEqual(inventory.count(repo), 1)
+        result = release.combine(partials)
+        selected = {row["package"]: result["sources"][row["source"]]["url"] for row in result["packages"]}
+        for name, packages in publishers.items():
+            for package in packages:
+                self.assertEqual(selected.get(package), "cpeter1207/" + name)
+            self.assertNotIn(packages[0] + "-dbgsym", selected)
+        self.assertEqual(selected["libsofia-sip-ua0"].split("/")[-1], "rpt_advanced-0.1.0-alpha36.tar.gz")
+        self.assertFalse(any(inputs.asterisk_package(name) for name in selected))
+
     def test_standalone_image_excludes_the_optional_asterisk_adapter(self):
         controller = "cpeter1207/rpt_advanced"
         rows = self.manifest()["packages"][:2]
@@ -1361,6 +1567,12 @@ class ImageInputs(unittest.TestCase):
         inputs.check_install_plan(packages, "Inst rpt-advanced-defaults [0.1] (1.0.1-1 project [all])")
         inputs.check_install_plan(packages, "0 upgraded, 0 newly installed.")
 
+    def test_unlisted_runtime_cannot_supply_a_standalone_dependency(self):
+        packages = self.manifest()["packages"]
+        for name in ("librptadv-example-adapter1", "librptadv-speech-adapter1"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, name):
+                inputs.check_install_plan(packages, f"Inst {name}:arm64 (1 project [arm64])")
+
     def test_manual_standalone_manifest_rejects_asterisk_even_with_a_complete_station(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "packages.json"
@@ -1381,7 +1593,11 @@ class ImageInputs(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             status = Path(directory) / "status"
             base = "Package: base-files\nStatus: install ok installed\nVersion: 13\n\n"
-            original = base + "Package: rpt-advanced\nStatus: install ok installed\nVersion: 1\n"
+            original = base + "".join(
+                f"Package: {name}\nStatus: install ok installed\nVersion: 1\n\n"
+                for name in ("rpt-advanced", "librptadv-example-adapter1",
+                             "librptadv-speech-adapter1", "rpt-advanced-phone-gateway")
+            )
             status.write_text(original)
 
             def solve(command, **kwargs):
@@ -1405,7 +1621,7 @@ class ImageInputs(unittest.TestCase):
                     with self.subTest(name=name), self.assertRaisesRegex(ValueError, name):
                         inputs.verify_clean_install(manifest, pins, status)
                 self.assertEqual(status.read_text(), original)
-                status.write_text(original + "\nPackage: app-rpt-advanced\nStatus: install ok installed\n")
+                status.write_text(original + "Package: app-rpt-advanced\nStatus: install ok installed\n")
                 with self.assertRaisesRegex(ValueError, "app-rpt-advanced"):
                     inputs.verify_clean_install(manifest, pins, status)
 
@@ -1426,7 +1642,7 @@ class ImageInputs(unittest.TestCase):
         }
 
         def select(repository, tag):
-            self.assertEqual(tag, pins[controller] if repository == controller else None)
+            self.assertEqual(tag, requested["tag"] if repository == requested["repository"] else None)
             return {
                 "tag_name": pins[repository],
                 "published_at": "2026-12-03T00:00:00Z",
@@ -1439,6 +1655,10 @@ class ImageInputs(unittest.TestCase):
 
         def fetch(url, digest, target, *, wrong_tag=None, wrong_source=False):
             self.assertEqual(digest, "a" * 64)
+            if url.endswith(".deb"):
+                self.assertIn(url, {item["url"] for item in manifest["packages"] if item["package"] in inputs.OWNERS})
+                target.write_bytes(b"controller")
+                return
             repository = next(repo for repo in pins if url.startswith(f"https://github.com/{repo}/"))
             base = f"https://github.com/{repository}/releases/download/{pins[repository]}"
             rows = [row for row in manifest["packages"] if row["url"].startswith(f"https://github.com/{repository}/")]
@@ -1457,8 +1677,12 @@ class ImageInputs(unittest.TestCase):
                 },
             }), encoding="utf-8")
 
-        with patch.object(release, "select_release", select), patch.object(release, "fetch_verified", fetch):
-            packages, cohort = release.resolve(list(pins), requested)
+        with (patch.object(release, "select_release", select), patch.object(release, "fetch_verified", fetch),
+              patch.object(release, "required_providers", return_value=set()) as external):
+            publishers = [*sorted(release.EXTERNAL_REPOS), *pins]
+            packages, cohort = release.resolve(publishers, requested)
+            self.assertEqual(external.call_count, 2)
+            self.assertFalse(release.EXTERNAL_REPOS.intersection(cohort))
             self.assertEqual(cohort[controller]["tag"], "v0.1.0")
             self.assertEqual(cohort[console]["tag"], "v0.2.0")
             self.assertEqual(cohort[defaults]["tag"], "v1.0.0")
@@ -1475,6 +1699,40 @@ class ImageInputs(unittest.TestCase):
             })
             with self.assertRaisesRegex(ValueError, "digest mismatch"):
                 release.resolve(list(pins), dict(requested, manifest_sha256="b" * 64))
+            with patch.dict(requested, repository=publishers[0]), self.assertRaisesRegex(ValueError, "inactive"):
+                release.resolve(publishers, requested)
+            external.side_effect = lambda name, binary: inputs.OWNERS[name]
+            with self.assertRaisesRegex(ValueError, "missing provider publisher"):
+                release.resolve(list(pins), requested)
+            pins.update(dict.fromkeys(release.EXTERNAL_REPOS, "v1.0.0"))
+            with self.assertRaisesRegex(ValueError, "incomplete provider selection"):
+                release.resolve(publishers, requested)
+            for name in sorted(inputs.EXTERNAL_PACKAGES):
+                manifest["packages"].append({
+                    "package": name, "version": inputs.PROVIDERS[name][1],
+                    "architecture": "all" if name == inputs.CATALOG else "arm64", "sha256": "b" * 64,
+                    "url": inputs.PUBLIC_RELEASES[name] + "v1.0.0/" + name + ".deb",
+                })
+            combined, cohort = release.resolve(publishers, requested)
+            self.assertEqual(set(cohort), set(publishers))
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "packages.json"
+                path.write_text(json.dumps(combined))
+                validate_release_manifest(path)
+                self.assertEqual(set(inputs.pinned_packages(combined["packages"])) - set(inputs.MINIMUM),
+                                 set(inputs.PROVIDERS))
+                for name, key, value in (
+                    ("rpt-advanced-webrtc-gateway", "version", "0.1.0~alpha2-1"),
+                    ("librptadv-sip-adapter2", "version", "0.1.0~alpha1-1"),
+                    (inputs.CATALOG, "version", "2.0.0-1"),
+                    (inputs.CATALOG, "architecture", "arm64"),
+                    ("rpt-advanced-phone-gateway", "source", "sofia"),
+                ):
+                    row = next(item for item in combined["packages"] if item["package"] == name)
+                    with self.subTest(name=name, key=key), patch.dict(row, {key: value}):
+                        path.write_text(json.dumps(combined))
+                        with self.assertRaisesRegex(ValueError, name):
+                            validate_release_manifest(path)
 
         with patch.object(release, "select_release", select):
             for overrides, error in (

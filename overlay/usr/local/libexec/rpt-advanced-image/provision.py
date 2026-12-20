@@ -40,7 +40,7 @@ def run(*args, **kwargs):
     return subprocess.run(args, check=True, **kwargs)
 
 
-def write(path, data, mode=0o600, group=None):
+def write(path, data, mode=0o600, group=None, *, create_only=False):
     """Publish a complete configuration file with its intended permissions."""
     with TemporaryDirectory(dir=path.parent) as temp:
         stage = Path(temp) / "new"
@@ -50,7 +50,10 @@ def write(path, data, mode=0o600, group=None):
             os.chown(stage, 0, grp.getgrnam(group).gr_gid)
         with stage.open("rb") as stream:
             os.fsync(stream.fileno())
-        stage.replace(path)
+        if create_only:
+            os.link(stage, path)
+        else:
+            stage.replace(path)
         fd = os.open(path.parent, os.O_DIRECTORY)
         try:
             os.fsync(fd)

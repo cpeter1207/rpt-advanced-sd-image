@@ -59,9 +59,12 @@ The shipped media range matches the OS ephemeral port range. Firewalls on a rout
 
 The image preconfigures the signed USBRadioPlus `trixie` APT source alongside the Raspberry Pi OS sources. The project source uses its own archive key through `Signed-By`. After enrolment, initial activation and network startup, the image refreshes package indexes and installs available upgrades in the background. It keeps locally modified package configuration and leaves any reboot to the operator. A failed update retries every five minutes until both steps succeed. Follow progress with `journalctl -u rpt-advanced-image-apt.service`.
 
-On an image already provisioned for the separate API, refresh the indexes
-before installing later updates. If your card still uses the embedded listener
-or the alpha35 opt-in, follow the migration steps below before upgrading.
+For routine updates on an image already provisioned for the separate API,
+refresh the indexes before installing updates. Before switching from an
+embedded listener, an alpha35 opt-in or an enrolled alpha36 controller to
+the gateway release, follow the migration procedure below. Preserve a copy
+before connecting an older image with a pending first-boot upgrade. That
+image can install newer packages automatically.
 
 ```sh
 sudo apt update
@@ -70,7 +73,7 @@ sudo apt upgrade
 
 APT offers an upgrade when a newer package version is published in the signed archive and can install newly required dependencies from that archive. The image's `packages.json` records the exact project packages installed when the image was built. The image smoke check verifies that the archive offers every package recorded there. [Project package repository](https://cpeter1207.github.io/USBRadioPlus/)
 
-## Move an existing image to the separate API
+## Move an existing image to the separate API or gateways
 
 Plan a maintenance window **before upgrading an older card**. Starting with
 controller `0.1.0~alpha30-1`, APT installs the management package and transfers
@@ -92,6 +95,14 @@ already running System Management and alpha35 images that opted into the
 separate API. The target release requires at least controller alpha36, API
 alpha3, watchdog alpha4 and management alpha4. The CLI, Product and bundled
 station adapters must match the controller's exact Debian version.
+
+For an enrolled `0.1.0~alpha36-1` image with a working separate API, use
+the same offline-copy procedure when upgrading to a newer controller that
+requires all four gateway services. Keep both station management channels
+enabled. The retired `external-api` selector must be absent. The migration
+checks the API, management and watchdog versions before accepting the
+source. It stops the API on the clone during package replacement.
+
 On an enrolled card, resolve any management drafts and wait for all management
 operations and certificate renewal to finish. Use a window with no scheduled
 backups. The migration checks the standard operator, console proxy and
@@ -110,9 +121,11 @@ APT run. Resolve any outstanding edits or conflicting automatic upgrades first.
    `sudo python3 scripts/migrate_image.py checkpoint`. The local record covers
    the package versions (including any staged API), listener selection, helper
    owner, confirmed active revision, identity and key fingerprints. On an
-   enrolled card, a separate `pre-api.json` checkpoint
-   also records fingerprints for the backup key and management ledger without
-   replacing the earlier checkpoint. Only the listener's current boot ID can
+   enrolled card, the checkpoint also records fingerprints for the backup
+   key and management ledger. Earlier controllers use `pre-api.json`.
+   An enrolled alpha36 image uses `pre-gateways.json`, preserving any
+   earlier checkpoint. The record includes any installed gateway and media
+   package versions for rollback. Only the listener's current boot ID can
    change across restarts. The schedule, claims and complete submitted history
    must match, including the boot ID in every receipt URL. Shut down immediately
    after the check succeeds.
@@ -123,7 +136,8 @@ APT run. Resolve any outstanding edits or conflicting automatic upgrades first.
    `sudo python3 scripts/migrate_image.py migrate-clone --original-offline /absolute/path/to/packages.json`.
    The script checks signed candidates, simulates the transaction and verifies
    the cached packages before stopping services. A held, missing or changed
-   candidate blocks the switch. After stopping the old services, it installs
+   candidate blocks the switch. After stopping the old services, the script
+   compares the complete offline package plan with the staged plan. It installs
    the verified downloads without further network access, checks that the
    station and API remain stopped and removes any alpha35 listener selector
    on the clone. It keeps the appliance CA and store keys and assigns HTTPS
@@ -184,6 +198,18 @@ bash scripts/smoke-image.sh .output/result/rpt-advanced-pi-arm64.img .output/smo
 ```
 
 Release package manifests contain a `packages` array of `package`, `version`, `architecture`, `url`, `sha256`, and `source`. Each source identifier indexes a `sources` object with the corresponding source archive's `url` and `sha256`. The installer validates every binary against the digest and its actual Debian control metadata. The console and watchdog packages come from public releases of `cpeter1207/rpt-advanced-web-console` and `cpeter1207/rpt-advanced-watchdog`.
+
+The resolver reads the verified Standalone package's Debian dependencies.
+The alpha36 image keeps its original package selection. A controller that
+requires all four gateway services selects the AllStarLink, EchoLink, Phone
+and WebRTC releases together with gateway PCM, SIP and Sofia. Product's
+own dependencies select the media library and en-US catalog independently.
+Partial gateway dependencies and release events for inactive
+components fail before image construction. If the controller no longer
+bundles Sofia, `inputs/sofia.json` identifies the runtime and matching
+source from the original release. The image and migration checks require
+exact signed versions for this set. Later compatible 1.x catalog updates
+can be installed independently through APT.
 
 The Standalone image excludes the Asterisk application and its control
 adapter. Automatic resolution filters them out. A supplied image manifest

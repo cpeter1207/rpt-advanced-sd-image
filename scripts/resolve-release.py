@@ -13,17 +13,24 @@ from tempfile import TemporaryDirectory
 
 from inputs import (
     COHORT,
+    EXTERNAL_PACKAGES,
+    EXTERNAL_PUBLISHERS,
+    OWNERS,
+    PROVIDERS,
     asterisk_package,
     check_management_publisher,
     fetch_verified,
     read_json,
     require,
+    required_providers,
     sha_ok,
     validate_release_manifest,
 )
 
 ASSET = "release-manifest.json"
 ROOT = Path(__file__).resolve().parents[1]
+CONTROLLER = "cpeter1207/rpt_advanced"
+EXTERNAL_REPOS = set(EXTERNAL_PUBLISHERS.values())
 
 
 def api(path):
@@ -64,11 +71,19 @@ def combine(partials):
             # This image runs the standalone controller, not the Asterisk host.
             if asterisk_package(name):
                 continue
-            if not (name in COHORT
+            if not (name in COHORT or name in PROVIDERS
                     or name.startswith(("lib", "rptadv-")) and not name.endswith(("-dev", "-dbg", "-dbgsym"))):
                 continue
             require(name not in packages, f"{name} is published by multiple configured components")
             packages[name] = dict(item, source=source)
+    # External SIP builds no longer bundle Sofia. Keep the runtime with the
+    # original controller release that shipped its corresponding source.
+    if "librptadv-sip-adapter2" in packages and "libsofia-sip-ua0" not in packages:
+        sofia = validate_release_manifest(ROOT / "inputs/sofia.json", component=(CONTROLLER, "v0.1.0-alpha36"))
+        runtime, = sofia["packages"]
+        require(runtime["package"] == "libsofia-sip-ua0", "wrong Sofia runtime")
+        sources["sofia"] = sofia["sources"][CONTROLLER]
+        packages[runtime["package"]] = dict(runtime, source="sofia")
     used_sources = {item["source"] for item in packages.values()}
     return {"packages": [packages[name] for name in sorted(packages)],
             "sources": {name: sources[name] for name in sorted(used_sources)}}
@@ -86,7 +101,13 @@ def resolve(repositories, requested):
     with TemporaryDirectory() as directory:
         partials = []
         cohort = {}
-        for repository in repositories:
+        require(repositories.count(CONTROLLER) == 1, "missing or duplicate controller publisher")
+        external = set()
+        active = set()
+        for repository in sorted(repositories, key=lambda repo: repo != CONTROLLER):
+            if repository in EXTERNAL_REPOS and repository not in active:
+                require(repository != requested_repo, "component is inactive for this controller")
+                continue
             required_tag = requested["tag"] if repository == requested_repo else None
             release = select_release(repository, required_tag)
             require(not required_tag or release["tag_name"] == required_tag, "release tag mismatch")
@@ -104,10 +125,23 @@ def resolve(repositories, requested):
             path = Path(directory) / f"{asset['id']}.json"
             fetch_verified(url, claimed, path)
             partial = validate_release_manifest(path, component=(repository, tag))
+            if repository == CONTROLLER:
+                packages = {p["package"]: p for p in partial["packages"]}
+                for owner in OWNERS:
+                    require(owner in packages, f"missing owner package: {owner}")
+                    item = packages[owner]
+                    binary = Path(directory) / f"{owner}.deb"
+                    fetch_verified(item["url"], item["sha256"], binary)
+                    external.update(required_providers(owner, binary))
+                active = {EXTERNAL_PUBLISHERS[name] for name in external}
+                require(active.issubset(repositories), "missing provider publisher")
             partials.append((repository, partial))
             cohort[repository] = {"tag": tag, "manifest_sha256": claimed,
                                   "published_at": release["published_at"]}
-    return combine(partials), cohort
+    combined = combine(partials)
+    selected = {item["package"] for item in combined["packages"]} & EXTERNAL_PACKAGES
+    require(selected == external, "incomplete provider selection")
+    return combined, cohort
 
 
 def main():

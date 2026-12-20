@@ -1,0 +1,20 @@
+{
+   "packages" : [
+      {
+         "architecture" : "arm64",
+         "package" : "libsofia-sip-ua0",
+         "sha256" : "43b5a0b5e1b2fee1e43a147f71e14534f592df5ade0ca7f5cae26daf93815861",
+         "source" : "cpeter1207/rpt_advanced",
+         "url" : "https://github.com/cpeter1207/rpt_advanced/releases/download/v0.1.0-alpha36/libsofia-sip-ua0_1.13.19-0_arm64.deb",
+         "version" : "1.13.19-0"
+      }
+   ],
+   "repository" : "cpeter1207/rpt_advanced",
+   "sources" : {
+      "cpeter1207/rpt_advanced" : {
+         "sha256" : "c004b741ccd058ba0ea87e2b0b35e218566f8b961fe68f48fe486937becb73c1",
+         "url" : "https://github.com/cpeter1207/rpt_advanced/releases/download/v0.1.0-alpha36/rpt_advanced-0.1.0-alpha36.tar.gz"
+      }
+   },
+   "tag" : "v0.1.0-alpha36"
+}
