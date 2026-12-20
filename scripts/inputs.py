@@ -15,26 +15,39 @@ from urllib.parse import quote, urlsplit
 
 UPSTREAM = Path(__file__).resolve().parents[1] / "inputs/upstream.json"
 MANAGEMENT = "rpt-advanced-management"
+API = "rpt-advanced-api"
+API_PACKAGES = (API, "librptadvstatus1", "librptadvcontrollerapi1")
+# The standalone package depends on the same binary version for all of these.
+STATION_PACKAGES = (
+    "rpt-advanced", "rpt-advanced-cli", "librptadv-product3",
+    "librptadv-file-adapter2", "librptadv-speech-adapter2",
+    "librptadv-control-standalone-adapter1", "librptadv-resolver-adapter1",
+    "librptadv-jitter-adapter1",
+)
+SPLIT_STATION = "0.1.0~alpha36-1"
 MINIMUM = {
-    "rpt-advanced": "0.1.0~alpha30-1",
-    "rpt-advanced-cli": "0.1.0~alpha30-1",
-    "librptadv-product3": "0.1.0~alpha30-1",
+    **dict.fromkeys(STATION_PACKAGES, SPLIT_STATION),
+    API: "0.1.0~alpha3-1",
+    "librptadvstatus1": "0.1.0~alpha1-1",
+    "librptadvcontrollerapi1": "0.1.0~alpha2-1",
     "librptadvschedule1": "0.1.0~alpha3-1",
-    MANAGEMENT: "0.1.0~alpha1-1",
-    "rpt-advanced-watchdog": "0.1.0~alpha2-1",
+    MANAGEMENT: "0.1.0~alpha4-1",
+    "rpt-advanced-watchdog": "0.1.0~alpha4-1",
     "rpt-advanced-console": "0.1.0~alpha7",
 }
 COHORT = {
-    "rpt-advanced": "arm64",
+    **dict.fromkeys(STATION_PACKAGES, "arm64"),
     MANAGEMENT: "arm64",
-    "librptadv-product3": "arm64",
+    **dict.fromkeys(API_PACKAGES, "arm64"),
     "librptadvschedule1": "arm64",
     "rpt-advanced-console": "all",
-    "rpt-advanced-cli": "arm64",
     "rpt-advanced-defaults": "all",
     "rpt-advanced-watchdog": "all",
 }
 PUBLIC_RELEASES = {
+    API: "https://github.com/cpeter1207/rpt-advanced-api/releases/download/",
+    "librptadvstatus1": "https://github.com/cpeter1207/librptadvstatus/releases/download/",
+    "librptadvcontrollerapi1": "https://github.com/cpeter1207/librptadvcontrollerapi/releases/download/",
     MANAGEMENT: "https://github.com/cpeter1207/rpt-advanced-management-releases/releases/download/",
     "rpt-advanced-console": "https://github.com/cpeter1207/rpt-advanced-web-console/releases/download/",
     "rpt-advanced-defaults": "https://github.com/cpeter1207/rpt-advanced-defaults/releases/download/",
@@ -77,13 +90,17 @@ def check_management_publisher(repositories):
             "management public release publisher has not been approved")
 
 
+def asterisk_package(name):
+    return name == "app-rpt-advanced" or name.startswith("librptadv-control-asterisk-adapter")
+
+
 def check_cohort(versions):
-    """The first helper handoff requires matching controller, CLI and Product."""
+    """Only install releases that agree on the sole HTTPS owner."""
     for name, floor in MINIMUM.items():
         require(subprocess.run(["dpkg", "--compare-versions", versions[name], "ge", floor],
                                check=False).returncode == 0,
-                f"{name} is older than the management cohort")
-    for name in ("rpt-advanced-cli", "librptadv-product3"):
+                f"{name} is older than the separate API cohort")
+    for name in STATION_PACKAGES[1:]:
         require(versions[name] == versions["rpt-advanced"], f"{name} must match rpt-advanced")
 
 
@@ -132,6 +149,8 @@ def validate_release_manifest(path, *, component=None):
         name = item["package"]
         require(re.fullmatch(r"[a-z0-9][a-z0-9+.-]+", name), "invalid package name")
         require(name not in names, f"duplicate package: {name}")
+        if not component:
+            require(not asterisk_package(name), f"Asterisk package in Standalone manifest: {name}")
         require(item["architecture"] in {"arm64", "all"}, f"wrong architecture: {name}")
         require(re.fullmatch(r"[A-Za-z0-9+.:~_-]+", item["version"]), f"invalid version: {name}")
         require(item["source"] in sources, f"missing corresponding source: {name}")
@@ -143,14 +162,14 @@ def validate_release_manifest(path, *, component=None):
             require(prefix, f"{name} has no approved public release publisher")
             require(item["url"].startswith(prefix),
                     f"{name} must come from its public release repository")
-        if name == MANAGEMENT:
+        if name in (MANAGEMENT, API):
             source = sources[item["source"]]["url"]
             base = item["url"].rsplit("/", 1)[0]
             require(re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9.]+)?",
                                  base.removeprefix(PUBLIC_RELEASES[name])) and
                     source.rsplit("/", 1)[0] == base and
                     re.fullmatch(r"[a-zA-Z0-9+._~-]+\.tar\.(?:gz|xz)", source.rsplit("/", 1)[1]),
-                    "management source release must match the public package release")
+                    f"{name} source release must match the public package release")
         asset = Path(urlsplit(item["url"]).path).name
         require(re.fullmatch(r"[A-Za-z0-9+._~-]+\.deb", asset), f"invalid asset name: {name}")
         require(asset not in assets, f"duplicate asset name: {asset}")
@@ -233,6 +252,55 @@ def signed_candidates(manifest):
     return [f"{item['package']}={item['version']}" for item in packages]
 
 
+def check_install_plan(packages, plan, *, clean=False):
+    """Check APT's actual selections, including packages added through dependencies."""
+    expected = {item["package"]: item["version"] for item in packages}
+    planned = set()
+    for line in plan.splitlines():
+        if not line.startswith("Inst "):
+            continue
+        # LC_ALL=C apt-get --simulate emits "Inst name[:arch] [old] (new ...)".
+        match = re.match(r"Inst ([^ :]+)(?::\S+)? (?:\[[^]]+\] )?\(([^ )]+)", line)
+        require(match, "unrecognized APT install line")
+        name, version = match.groups()
+        require(not asterisk_package(name), f"Standalone would install Asterisk package: {name}")
+        if name in expected:
+            floor = expected[name]
+            if name in MINIMUM:
+                require(version == floor, f"wrong signed selection for {name}")
+            else:
+                require(subprocess.run(["dpkg", "--compare-versions", version, "ge", floor],
+                                       check=False).returncode == 0, f"older selection for {name}")
+            planned.add(name)
+    if clean:
+        missing = sorted(expected.keys() - planned)
+        require(not missing, f"missing from clean Standalone transaction: {', '.join(missing)}")
+
+
+def verify_clean_install(manifest, pins, status=Path("/var/lib/dpkg/status")):
+    """Resolve the signed Standalone cohort without help from installed project packages."""
+    project = {item["package"] for item in manifest["packages"]}
+    # Keep the upgrade policy for other manifest packages, including shipped defaults.
+    targets = [*pins, *sorted(project.difference(MINIMUM))]
+    with TemporaryDirectory() as directory:
+        isolated = Path(directory) / "status"
+        with isolated.open("w", encoding="utf-8") as stream:
+            for paragraph in status.read_text(encoding="utf-8").strip().split("\n\n"):
+                fields = message_from_string(paragraph)
+                name = fields["Package"]
+                require(name and fields["Status"], "missing package name or status in dpkg database")
+                require(not asterisk_package(name) or fields["Status"].endswith((" config-files", " not-installed")),
+                        f"Asterisk package installed on Standalone image: {name}")
+                if name not in project:
+                    stream.write(paragraph + "\n\n")
+        plan = subprocess.check_output(
+            ["apt-get", "--simulate", "--no-remove", "--no-install-recommends",
+             "-o", f"Dir::State::status={isolated}", "-o", "Dir::Cache::pkgcache=", "install", *targets],
+            text=True, env=dict(os.environ, LC_ALL="C"),
+        )
+    check_install_plan(manifest["packages"], plan, clean=True)
+
+
 def fetch_verified(url, sha256, target):
     with target.with_suffix(target.suffix + ".partial").open("xb") as partial:
         temporary = Path(partial.name)
@@ -257,7 +325,7 @@ def fetch_packages(manifest, directory):
     directory.mkdir(exist_ok=False)
     for item in manifest["packages"]:
         name = item["package"]
-        if name == MANAGEMENT:
+        if name in (MANAGEMENT, API):
             # A private or missing source archive must also block distribution.
             source = manifest["sources"][item["source"]]
             with TemporaryDirectory() as work:
@@ -274,7 +342,7 @@ def fetch_packages(manifest, directory):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "command", choices=["validate", "packages", "package-names", "verify-apt", "verify-signed", "upstream", "value"]
+        "command", choices=["validate", "packages", "package-names", "verify-apt", "verify-plan", "verify-signed", "upstream", "value"]
     )
     parser.add_argument("input")
     parser.add_argument("output", nargs="?")
@@ -290,8 +358,12 @@ def main():
     elif args.command == "verify-apt":
         manifest = validate_release_manifest(Path(args.input))
         verify_archive_versions(manifest["packages"], Path(args.output).read_text(encoding="utf-8"))
+    elif args.command == "verify-plan":
+        manifest = validate_release_manifest(Path(args.input))
+        check_install_plan(manifest["packages"], Path(args.output).read_text(encoding="utf-8"))
     elif args.command == "verify-signed":
-        signed_candidates(validate_release_manifest(Path(args.input)))
+        manifest = validate_release_manifest(Path(args.input))
+        verify_clean_install(manifest, signed_candidates(manifest))
     else:
         selected = read_json(UPSTREAM)[args.input]
         if args.command == "upstream":

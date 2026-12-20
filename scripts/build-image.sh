@@ -116,14 +116,17 @@ sudo ln -sf /usr/share/rpt-advanced/nginx/controller-http.conf "$target/etc/ngin
 sudo ln -sf /usr/share/rpt-advanced-management/nginx/http.conf "$target/etc/nginx/conf.d/rpt-advanced-management-http.conf"
 in_image test -f /usr/libexec/rpt-advanced-watchdog/pki.py
 in_image test -x /usr/bin/rpt-advanced-management
+in_image test -x /usr/bin/rpt-advanced-api
 in_image test -x /usr/bin/rpt-advanced-store
 [[ $(in_image dpkg-query -S /usr/bin/rpt-advanced-store) == 'rpt-advanced-management: /usr/bin/rpt-advanced-store' ]]
 sudo rm -f -- "$target/etc/nginx/sites-enabled/default"
 sudo rm -f -- "$target/etc/ssh/sshd_not_to_be_run"
+# The API package leaves activation to the appliance once provisioning is ordered.
+[[ $(sudo systemctl --root="$target" is-enabled rpt-advanced-api.service) == disabled ]]
 sudo systemctl --root="$target" enable \
     ssh.service avahi-daemon.service nftables.service \
     rpt-advanced-image-provision.service rpt-advanced-image-activate.service \
-    rpt-advanced.service rpt-advanced-accounts.service nginx.service \
+    rpt-advanced.service rpt-advanced-api.service rpt-advanced-accounts.service nginx.service \
     rpt-advanced-dex.service rpt-advanced-oauth.service rpt-advanced-watchdog.timer \
     rpt-advanced-watchdog-renew.timer rpt-advanced-image-apt.timer \
     rpt-advanced-management.service rpt-advanced-management-job.socket \
@@ -175,7 +178,7 @@ if [[ -n "$first_user" ]]; then
         exit 1
     fi
 fi
-for generated in rpt_advanced.service.json accounts.env image-credentials appliance-ca.pem image-provisioned image-identity.json recovered-store; do
+for generated in rpt_advanced.service.json accounts.env image-credentials appliance-ca.pem image-provisioned image-identity.json recovered-store external-api api-client-pins.json; do
     if sudo test -e "$target/etc/rpt_advanced/$generated"; then
         printf 'Image unexpectedly contains generated appliance material: %s\n' "$generated" >&2
         exit 1

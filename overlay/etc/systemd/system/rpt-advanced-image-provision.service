@@ -6,6 +6,7 @@ Wants=network-online.target
 After=network-online.target cloud-config.service userconfig.service
 Before=rpt-advanced.service rpt-advanced-accounts.service nginx.service rpt-advanced-dex.service rpt-advanced-oauth.service
 Before=rpt-advanced-management.service rpt-advanced-management-offline.service
+Before=rpt-advanced-api.service
 Before=rpt-advanced-management-destination.service rpt-advanced-management-finish.service
 Before=rpt-advanced-watchdog-renew.service rpt-advanced-image-apt.service
 RequiresMountsFor=/boot/firmware

@@ -13,6 +13,7 @@ from tempfile import TemporaryDirectory
 
 from inputs import (
     COHORT,
+    asterisk_package,
     check_management_publisher,
     fetch_verified,
     read_json,
@@ -61,7 +62,7 @@ def combine(partials):
         for item in partial["packages"]:
             name = item["package"]
             # This image runs the standalone controller, not the Asterisk host.
-            if name.startswith("librptadv-control-asterisk-adapter"):
+            if asterisk_package(name):
                 continue
             if not (name in COHORT
                     or name.startswith(("lib", "rptadv-")) and not name.endswith(("-dev", "-dbg", "-dbgsym"))):

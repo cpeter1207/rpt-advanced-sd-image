@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from contextlib import nullcontext
 from email import message_from_string
 from io import BytesIO
 from itertools import cycle
@@ -17,12 +18,21 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
+from uuid import uuid4
+
+import smoke_status
 
 import inputs
 from inputs import validate_release_manifest, verify_archive_versions
 
 ROOT = Path(__file__).resolve().parents[1]
 MANAGEMENT = "rpt-advanced-management"
+CONTROLLER_DEBS = (
+    "rpt-advanced", "rpt-advanced-cli", "librptadv-product3",
+    "librptadv-file-adapter2", "librptadv-speech-adapter2",
+    "librptadv-control-standalone-adapter1", "librptadv-resolver-adapter1",
+    "librptadv-jitter-adapter1",
+)
 MANAGEMENT_PUBLISHER = "cpeter1207/rpt-advanced-management-releases"
 MANAGEMENT_PREFIX = f"https://github.com/{MANAGEMENT_PUBLISHER}/releases/download/"
 PROVISION = ROOT / "overlay/usr/local/libexec/rpt-advanced-image/provision.py"
@@ -42,6 +52,106 @@ page_spec.loader.exec_module(page)
 smoke_spec = importlib.util.spec_from_file_location("smoke_login", ROOT / "scripts/smoke-login.py")
 smoke = importlib.util.module_from_spec(smoke_spec)
 smoke_spec.loader.exec_module(smoke)
+
+
+recovery_spec = importlib.util.spec_from_file_location("api_recovery", ROOT / "scripts/smoke-api-recovery.py")
+recovery = importlib.util.module_from_spec(recovery_spec)
+recovery_spec.loader.exec_module(recovery)
+
+
+class ApiRecovery(unittest.TestCase):
+    host_url = "https://fixture.local"
+
+    def test_actual_image_harness_runs_the_disposable_guest_check(self):
+        smoke = (ROOT / "scripts/smoke-image.sh").read_text()
+        self.assertIn('sudo python3 -EsB /opt/rpt-image-smoke/smoke-api-recovery.py', smoke)
+        self.assertIn('scripts/smoke_status.py', smoke)
+        stopped = smoke.split("sudo systemctl stop rpt-advanced.service", 1)[1].split(
+            "systemctl start rpt-advanced.service", 1)[0]
+        self.assertIn("smoke-api-recovery.py --station-offline", stopped)
+
+    def test_stopped_station_refuses_fresh_reads_without_serving_old_state(self):
+        with patch.object(recovery, "connect") as connect:
+            response = connect.return_value.getresponse.return_value
+            response.status = 503
+            response.read.return_value = b""
+            recovery.station_offline()
+            paths = [call.args[1] for call in connect.return_value.request.call_args_list]
+            self.assertEqual(paths, ["/api/v1/health/", "/api/v1/status/snapshot/?site=true", "/api/v1/operations/"])
+            for status, body in [(200, b"{}"), (502, b""), (503, b'{"active_revision":"old"}'),
+                                 (503, b'{"snapshot_id":"old"}'), (503, b'{"requests":[]}')]:
+                response.status, response.read.return_value = status, body
+                with self.subTest(status=status, body=body), self.assertRaises(RuntimeError):
+                    recovery.station_offline()
+
+    def test_delegated_subscription_requires_a_close_or_eof_before_the_deadline(self):
+        update = b"\x81\x02{}"
+        for termination in (b"", b"\x88\x02\x03\xe8"):
+            smoke_status.wait_closed(BytesIO(update + termination))
+        with self.assertRaises(TimeoutError):
+            smoke_status.wait_closed(BytesIO(update + update), seconds=0)
+        for invalid in (b"\x81", b"\x81\x02x", b"\x81\x80", b"\x88\x01x"):
+            with self.subTest(invalid=invalid), self.assertRaises(RuntimeError):
+                smoke_status.wait_closed(BytesIO(invalid))
+
+    def test_account_loss_retires_the_stream_and_reconnects_to_the_original_boot(self):
+        revision = "12222222-1111-4111-8111-111111111111"
+
+        def health():
+            return BytesIO(json.dumps({"status": {"active_revision": revision}}).encode())
+
+        for restored in ("first", "other"):
+            with (
+                self.subTest(restored=restored),
+                patch.object(smoke, "browser_status") as status,
+                patch.object(smoke.subprocess, "run") as run,
+                patch.object(smoke.time, "sleep"),
+            ):
+                reader = BytesIO(b"\x88\x00")
+                status.side_effect = [nullcontext(("first", reader)), nullcontext((restored, BytesIO()))]
+                browser = Mock()
+                unavailable = HTTPError(self.host_url, 503, "Offline", {}, BytesIO(b"{}"))
+                browser.open.side_effect = [health(), unavailable, unavailable, health()]
+                if restored == "first":
+                    smoke.accounts_interruption(browser, self.host_url, None, None)
+                else:
+                    with self.assertRaisesRegex(SystemExit, "boot"):
+                        smoke.accounts_interruption(browser, self.host_url, None, None)
+                self.assertEqual(reader.tell(), 2)
+                self.assertEqual([call.args[0][2] for call in run.call_args_list], ["stop", "start"])
+
+    def test_recovery_fails_on_replay_wrong_revision_or_changed_boot(self):
+        row = {"request": "original", "phase": "completed"}
+        state = {"historical_activation": "confirmed", "active_revision": "new", "desired_revision": "new"}
+        recovery.verify([row], "original", "completed", state, "old", "boot", "boot")
+        for records, phase, health, boot in [
+            ([], "completed", state, "boot"),
+            ([row, row], "completed", state, "boot"),
+            ([dict(row, request="other")], "completed", state, "boot"),
+            ([dict(row, phase="running")], "completed", state, "boot"),
+            ([row], "failed", state, "boot"),
+            ([row], "completed", dict(state, desired_revision="different"), "boot"),
+            ([row], "completed", dict(state, historical_activation="pending"), "boot"),
+            ([row], "completed", dict(state, historical_activation="failed"), "boot"),
+            ([row], "completed", dict(state, active_revision=None, desired_revision=None), "boot"),
+            ([row], "completed", dict(state, active_revision="old", desired_revision="old"), "boot"),
+            ([row], "completed", state, "restarted"),
+        ]:
+            with (
+                self.subTest(records=records, phase=phase, health=health, boot=boot),
+                self.assertRaises(RuntimeError),
+            ):
+                recovery.verify(records, "original", phase, health, "old", "boot", boot)
+
+    def test_reconnect_requires_a_first_snapshot_and_bounded_server_frame(self):
+        data = json.dumps({"type": "snapshot", "seq": "1", "boot_id": "station"}).encode()
+        for width, marker in [(0, len(data)), (2, 126), (8, 127)]:
+            payload = bytes([129, marker]) + (len(data).to_bytes(width) if width else b"") + data
+            self.assertEqual(smoke_status.snapshot_frame(BytesIO(payload)), "station")
+        for payload in [b"", bytes([129, 128]), bytes([1, 0]), bytes([129, 127]) + (8 << 20).to_bytes(8),
+                        bytes([129, len(data)]) + data[:-2], bytes([129, len(data)]) + data.replace(b'"1"', b'"2"')]:
+            with self.subTest(payload=payload), self.assertRaises(RuntimeError):
+                smoke_status.snapshot_frame(BytesIO(payload))
 
 
 class ManagementSmoke(unittest.TestCase):
@@ -208,26 +318,185 @@ class FirstBootApt(unittest.TestCase):
                                IDENTITY=root / "identity", CREDENTIALS=root),
                 patch.object(migration.os, "access", return_value=True),
                 patch.object(migration.subprocess, "check_output") as query,
-                patch.object(migration, "versions", side_effect=lambda names: sorted(names)),
             ):
+                def installed(*args, **kwargs):
+                    if "-S" in args[0]:
+                        return f"{owner}: /usr/bin/rpt-advanced-store\n"
+                    return "".join(f"installed {name}={value}\n" for name, value in packages.items())
+
+                query.side_effect = installed
+                packages = {**inputs.MINIMUM, **dict.fromkeys(CONTROLLER_DEBS, "0.1.0~alpha35-1"),
+                            "rpt-advanced-watchdog": "0.1.0~alpha3-1"}
+                del packages[inputs.API], packages[MANAGEMENT]
                 for owner in ("rpt-advanced", MANAGEMENT):
-                    query.return_value = f"{owner}: /usr/bin/rpt-advanced-store\n"
+                    if owner == MANAGEMENT:
+                        packages[owner] = inputs.MINIMUM[owner]
                     record = migration.snapshot()
                     self.assertEqual(record["helper_owner"], owner)
-                    self.assertEqual(MANAGEMENT in record["versions"], owner == MANAGEMENT)
-                query.return_value = "other: /usr/bin/rpt-advanced-store\n"
+                    self.assertEqual(record["versions"], sorted(f"{p}={v}" for p, v in packages.items()))
+                    self.assertFalse(record["external_api"])
+                owner = "other"
                 with self.assertRaisesRegex(ValueError, "helper owner"):
                     migration.snapshot()
-                query.return_value = f"{MANAGEMENT}: /usr/bin/rpt-advanced-store\n"
-                (root / "enabled").touch()
-                with self.assertRaisesRegex(ValueError, "pre-management"):
+                owner = MANAGEMENT
+                packages[inputs.API] = "0.1.0~alpha1-1"
+                staged = migration.snapshot()
+                self.assertFalse(staged["external_api"])
+                self.assertIn("rpt-advanced-api=0.1.0~alpha1-1", staged["versions"])
+                with self.assertRaisesRegex(ValueError, "changed"):
+                    migration.verify_original({**record, "active_revision": "old"}, stopped=True)
+                for name, changed, message in (
+                    ("librptadv-product3", "0.1.0~alpha34-1", "match"),
+                    ("rpt-advanced-watchdog", "0.1.0~alpha4-1", "watchdog"),
+                ):
+                    with patch.dict(packages, {name: changed}), self.assertRaisesRegex(ValueError, message):
+                        migration.snapshot()
+                with patch.dict(packages, inputs.MINIMUM), self.assertRaisesRegex(ValueError, "already"):
                     migration.snapshot()
+                (root / "enabled").touch()
+                with self.assertRaisesRegex(ValueError, "management ingress"):
+                    migration.snapshot()
+
+    def test_empty_management_ledger_requires_one_valid_listener_boot(self):
+        import migrate_image as migration
+
+        with tempfile.TemporaryDirectory() as directory:
+            history = Path(directory) / "ledger.json"
+            durable = {
+                "generation": str(uuid4()), "policy": {"enabled": False, "at": ""},
+                "claim": None, "entries": [],
+            }
+            boot = str(uuid4())
+            provision.put_json(history, {**durable, "boot": boot})
+            expected = migration.ledger_digest(history)
+            provision.put_json(history, {**durable, "boot": str(uuid4())})
+            self.assertEqual(migration.ledger_digest(history), expected)
+            for invalid in (None, 1, "invalid", boot.replace("-", ""), "00000000-0000-0000-0000-000000000000"):
+                provision.put_json(history, {**durable, "boot": invalid})
+                with self.assertRaisesRegex(ValueError, "boot"):
+                    migration.ledger_digest(history)
+            provision.put_json(history, durable)
+            with self.assertRaisesRegex(ValueError, "boot"):
+                migration.ledger_digest(history)
+            history.write_text(f'{{"boot":"{boot}","boot":"{boot}",' + json.dumps(durable)[1:])
+            with self.assertRaisesRegex(ValueError, "duplicate"):
+                migration.ledger_digest(history)
+
+    def test_enrolled_checkpoint_protects_history_archive_key_and_recovery(self):
+        import fcntl
+
+        import migrate_image as migration
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ledger = root / "state"
+            jobs = root / "jobs"
+            for folder in (ledger, jobs):
+                folder.mkdir()
+                (folder / "worker.lock").touch()
+            for marker in ("complete", "enabled", "image-provisioned", "root.key", "ca.pem"):
+                (root / marker).touch()
+            (root / "http").symlink_to("/usr/share/rpt-advanced-management/nginx/http.conf")
+            provision.put_json(root / "identity", {"id": "store", "host": "radio.local"})
+            provision.put_json(root / "service", {
+                "store_uuid": "store", "store_path": str(provision.STORE), "write_key_id": "current"})
+            for name in (provision.BACKUP_KEY, provision.STORE_PREFIX + "current"):
+                provision.write(root / name, os.urandom(32))
+            history = ledger / "ledger.json"
+
+            def receipt(state):
+                return {"receipt": {"state": state}}
+
+            boot, generation = str(uuid4()), str(uuid4())
+            row = {
+                "boot": boot, "request": str(uuid4()), "id": str(uuid4()),
+                "actor": "00000000-0000-0000-0000-000000000000", "identity": None,
+                "configuration": {"submitted": True, "action": {"action": "create_backup"}},
+                "task": "scheduled", "submitted_from": None, **receipt("succeeded"),
+            }
+            book = {
+                "boot": boot, "policy": {"enabled": True, "at": "every day at 00:00 in UTC"},
+                "generation": generation, "claim": [generation, 86400], "entries": [row],
+            }
+            provision.put_json(history, book)
+            with (
+                patch.multiple(migration, CHECKPOINT=root / "pre-management.json", HTTP=root / "http",
+                               LEDGER=ledger, JOBS=jobs),
+                patch.multiple(migration.image, CONFIG=root, MANAGEMENT=root, SERVICE=root / "service",
+                               IDENTITY=root / "identity", CREDENTIALS=root),
+                patch.object(migration, "helper", return_value=MANAGEMENT),
+                patch.object(migration, "versions", return_value=[
+                    *(f"{name}=0.1.0~alpha35-1" for name in CONTROLLER_DEBS),
+                    "rpt-advanced-watchdog=0.1.0~alpha3-1"
+                ]) as versions,
+                patch.object(migration, "active_revision", return_value="original"),
+            ):
+                self.assertEqual(migration.checkpoint_path(), root / "pre-api.json")
+                checkpoint = {**migration.snapshot(), "active_revision": "original"}
+                migration.verify_original(checkpoint)
+                # Listener restarts rotate the top-level boot only. The boot
+                # on a submitted operation remains part of its receipt URL.
+                restarted = {**book, "boot": str(uuid4())}
+                provision.put_json(history, restarted)
+                migration.verify_original(checkpoint)
+                for change in (
+                    {"policy": {"enabled": False, "at": ""}}, {"generation": str(uuid4())},
+                    {"claim": [generation, 86401]}, {"entries": []},
+                    {"entries": [{**row, "boot": restarted["boot"]}]},
+                    {"entries": [{**row, **receipt("failed")}]}, {"extra": True},
+                ):
+                    with self.subTest(change=next(iter(change))):
+                        provision.put_json(history, {**restarted, **change})
+                        with self.assertRaisesRegex(ValueError, "changed"):
+                            migration.verify_original(checkpoint)
+                provision.put_json(history, {**book, "entries": [row] * 257})
+                with self.assertRaisesRegex(ValueError, "history"):
+                    migration.management_state()
+                provision.put_json(history, restarted)
+                for folder in (ledger, jobs):
+                    with (folder / "worker.lock").open("rb") as lock:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        with self.assertRaisesRegex(ValueError, "busy"), migration.management_lease():
+                            self.fail("accepted competing lease")
+                with migration.management_lease():
+                    migration.verify_original(checkpoint)
+                (jobs / "restore.json").touch()
+                with self.assertRaisesRegex(ValueError, "recovery"):
+                    migration.snapshot()
+                (jobs / "restore.json").unlink()
+                provision.put_json(jobs / "job.json", receipt("running"))
+                with self.assertRaisesRegex(ValueError, "job"):
+                    migration.snapshot()
+                provision.put_json(jobs / "job.json", receipt("succeeded"))
+                for state in ("running", "queued", "unknown", "draft"):
+                    entry = {**row, **receipt(state)}
+                    if state == "draft":
+                        entry["task"] = None
+                    provision.put_json(history, {**book, "entries": [entry]})
+                    with self.assertRaisesRegex(ValueError, "operation"):
+                        migration.snapshot()
+                provision.put_json(history, restarted)
+                provision.write(root / provision.BACKUP_KEY, os.urandom(32))
+                with self.assertRaisesRegex(ValueError, "changed"):
+                    migration.verify_original(checkpoint)
+                (root / "external-api").touch()
+                with self.assertRaisesRegex(ValueError, "external API"):
+                    migration.snapshot()
+                versions.return_value.append("rpt-advanced-api=0.1.0~alpha1-1")
+                selected = migration.snapshot()
+                self.assertTrue(selected["external_api"])
+                (root / "external-api").unlink()
+                with self.assertRaisesRegex(ValueError, "changed"):
+                    migration.verify_original({**selected, "active_revision": "original"})
 
     def test_migration_preserves_local_settings_and_rejects_an_identity_mismatch(self):
         import migrate_image
 
         identity = {"id": "test-uuid", "host": "test.local"}
-        service = {"store_uuid": identity["id"], "clients": [{"identity": "operator-cli"}],
+        clients = [{"identity": "operator-cli", "leaf_certificate": "operator-leaf"},
+                   {"identity": "console-proxy", "leaf_certificate": "proxy-leaf",
+                    "browser_principal_proxy": True}]
+        service = {"store_uuid": identity["id"], "clients": clients,
                    "access": {"issuer": "https://test.local/oidc"}, "extra": "local-setting"}
         nginx = "  include /usr/share/rpt-advanced/nginx/controller-server.conf;\n"
         env = "RPT_ADVANCED_ACCOUNT_OWNERS=first\n"
@@ -235,6 +504,8 @@ class FirstBootApt(unittest.TestCase):
                "certificates": [{"name": "controller-api", "path": "/old"}]}
         config = migrate_image.configure(identity, service, nginx, env, old)
         self.assertEqual(config[0]["extra"], "local-setting")
+        self.assertTrue(config[0]["refresh_client_pins"])
+        self.assertIn({"unit": "rpt-advanced-api.service"}, config[3]["services"])
         self.assertEqual(config[0]["clients"][-1], provision.PROBE)
         self.assertIn("/rpt-advanced-management/nginx/server.conf", config[1])
         self.assertEqual(config[2], env + "RPT_ADVANCED_MANAGEMENT_ISSUER=https://test.local/oidc\n")
@@ -242,6 +513,9 @@ class FirstBootApt(unittest.TestCase):
         self.assertFalse(config[3]["wifi"]["recover"])
         self.assertEqual(config, migrate_image.configure(identity, *config))
         for bad in [{"store_uuid": "different"}, {"access": {"issuer": "https://other.local/oidc"}},
+                    {"clients": [*clients, clients[0]]}, {"clients": clients[:1]},
+                    {"clients": [*clients, {"identity": "other", "leaf_certificate": "other-leaf"}]},
+                    {"clients": [clients[0], {**clients[1], "browser_principal_proxy": False}]},
                     {"clients": [{"identity": provision.PROBE["identity"], "leaf_certificate": "proxy-leaf"}]}]:
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 migrate_image.configure(identity, {**service, **bad}, nginx, env, old)
@@ -249,9 +523,10 @@ class FirstBootApt(unittest.TestCase):
     def test_migration_stages_exact_versions_before_stopping_services(self):
         import migrate_image
 
-        pins = ["rpt-advanced=0.1.0~alpha30-1", "rpt-advanced-management=0.1.0~alpha1-1"]
+        pins = [f"{name}={version}" for name, version in inputs.MINIMUM.items()]
         with patch.object(migrate_image, "run") as run, patch.object(
                 inputs, "signed_candidates", return_value=pins) as check:
+            run.return_value.stdout = ""
             migrate_image.stage({"packages": []})
             check.assert_called_once()
             apt = [call.args for call in run.call_args_list]
@@ -262,7 +537,12 @@ class FirstBootApt(unittest.TestCase):
             for command in apt[1:]:
                 self.assertIn("--no-remove", command)
                 self.assertIn("--reinstall", command)
-                self.assertEqual(command[-2:], tuple(pins))
+                self.assertEqual(command[-len(pins):], tuple(pins))
+            run.reset_mock()
+            run.return_value.stdout = "Inst app-rpt-advanced (0.1.0~alpha36-1 project [arm64])"
+            with self.assertRaisesRegex(ValueError, "app-rpt-advanced"):
+                migrate_image.stage({"packages": []})
+            self.assertEqual(run.call_count, 2)
             run.reset_mock()
             check.side_effect = ValueError("held")
             with self.assertRaisesRegex(ValueError, "held"):
@@ -297,6 +577,27 @@ class FirstBootApt(unittest.TestCase):
                 with self.subTest(name=name), self.assertRaises(ValueError):
                     migrate_image.verify_original({**checkpoint, name: "changed"})
 
+    def test_rollback_waits_for_the_running_station_and_never_changes_the_checkpoint(self):
+        import migrate_image as migration
+
+        state = {"identity": {"id": "original"}, "versions": ["retained"]}
+        saved = {**state, "active_revision": "confirmed"}
+        with (
+            patch.object(migration, "snapshot", return_value=state),
+            patch.object(migration, "active_revision") as live,
+            patch.object(migration.time, "sleep") as sleep,
+        ):
+            live.side_effect = [subprocess.CalledProcessError(1, []), ValueError("starting"), "confirmed"]
+            migration.verify_original(saved, wait=True)
+            self.assertEqual(sleep.call_count, 2)
+            live.side_effect = ["different"]
+            with self.assertRaisesRegex(ValueError, "changed"):
+                migration.verify_original(saved, wait=True)
+            live.side_effect = ValueError("starting")
+            with self.assertRaisesRegex(ValueError, "starting"):
+                migration.verify_original(saved, wait=True)
+            self.assertEqual(saved, {**state, "active_revision": "confirmed"})
+
     def test_activation_checkpoint_refuses_a_missing_or_invalid_revision(self):
         import migrate_image as migration
 
@@ -307,7 +608,14 @@ class FirstBootApt(unittest.TestCase):
                 run.return_value.stdout = bad
                 with self.assertRaisesRegex(ValueError, "active revision"):
                     migration.active_revision()
-            run.return_value.stdout = json.dumps({"status": {"active_revision": revision}})
+            settled = {"active_revision": revision, "desired_revision": revision,
+                       "historical_activation": "confirmed"}
+            for change in ({"desired_revision": "different"}, {"historical_activation": "pending"},
+                           {"historical_activation": "failed"}):
+                run.return_value.stdout = json.dumps({"status": {**settled, **change}})
+                with self.subTest(change=change), self.assertRaisesRegex(ValueError, "active revision"):
+                    migration.active_revision()
+            run.return_value.stdout = json.dumps({"status": settled})
             self.assertEqual(migration.active_revision(), revision)
 
     def test_clone_activation_uses_the_existing_ca_and_disables_the_old_timer(self):
@@ -321,14 +629,18 @@ class FirstBootApt(unittest.TestCase):
             provision.write(keys / store, os.urandom(32))
             identity = {"id": "store-id", "host": "radio.local"}
             expected = hashlib.sha256((keys / store).read_bytes()).hexdigest()
-            checkpoint = {"identity": identity, "keys": {store: expected}, "ca": "retained", "versions": []}
+            checkpoint = {"identity": identity, "keys": {store: expected}, "ca": "retained", "versions": [],
+                          "external_api": False}
             provision.put_json(root / "previous", {**checkpoint, "active_revision": "expected"})
             provision.put_json(root / "service", {
-                "store_uuid": identity["id"], "clients": [], "access": {"issuer": "https://radio.local/oidc"}})
+                "store_uuid": identity["id"], "clients": [
+                    {"identity": "operator-cli", "leaf_certificate": "operator-leaf"},
+                    {"identity": "console-proxy", "leaf_certificate": "proxy-leaf", "browser_principal_proxy": True}
+                ], "access": {"issuer": "https://radio.local/oidc"}})
             provision.put_json(root / "watchdog", {})
             provision.write(root / "nginx", "include /usr/share/rpt-advanced/nginx/controller-server.conf;\n")
             provision.write(root / "accounts.env", "RPT_ADVANCED_ACCOUNT_OWNERS=first\n")
-            pins = ["rpt-advanced-management=0.1.0~alpha1-1"]
+            pins = [f"{name}={version}" for name, version in inputs.MINIMUM.items()]
             with (
                 patch.multiple(migration, CHECKPOINT=root / "previous", NGINX=root / "nginx",
                                WATCHDOG=root / "watchdog", HTTP=root / "http", INSTALLED=root / "provision.py"),
@@ -362,17 +674,92 @@ class FirstBootApt(unittest.TestCase):
                 owner.assert_called_with(MANAGEMENT)
                 verify.assert_called_once_with("radio.local", "expected")
                 self.assertTrue((root / "enabled").is_file())
+                for marker in ("station-probe", "station-recovery"):
+                    self.assertTrue((root / marker).is_file(), marker)
+                self.assertFalse((root / "external-api").exists())
+                ordering = (root / "units/rpt-advanced.service.d/image-order.conf").read_text()
+                self.assertNotIn("rpt-advanced-accounts.service", ordering)
                 calls = [call.args for call in run.call_args_list]
                 stopped = calls.index(("systemctl", "disable", "--now", "rpt-advanced-image-renew.timer"))
                 self.assertLess(calls.index((*migration.APT, "--download-only", "install", *pins)), stopped)
                 self.assertLess(stopped, calls.index((*migration.APT, "--no-download", "install", *pins)))
                 self.assertIn(("nginx", "-t"), calls)
                 started = next(command for command in calls if command[:2] == ("systemctl", "start"))
+                create = calls.index(("systemd-tmpfiles", "--create", "rpt-advanced-api.conf"))
+                self.assertLess(calls.index((*migration.APT, "--no-download", "install", *pins)), create)
+                self.assertLess(create, calls.index(started))
                 for unit in ("rpt-advanced-oauth.service", "rpt-advanced-dex.service", "nginx.service",
-                             "rpt-advanced-accounts.service", "rpt-advanced.service",
+                             "rpt-advanced-accounts.service", "rpt-advanced.service", "rpt-advanced-api.service",
                              "rpt-advanced-management.service", "rpt-advanced-management-job.socket"):
                     self.assertIn(unit, started)
                     self.assertIn(("systemctl", "is-active", "--quiet", unit), calls)
+
+                # Exercise the same deployment transaction with management already enrolled.
+                run.reset_mock()
+                verify.reset_mock()
+                checkpoint["management"] = {"ledger": "old", "backup_key": "retained"}
+                provision.put_json(root / "pre-api.json", {**checkpoint, "active_revision": "expected"})
+                with (
+                    patch.object(migration, "management_lease") as lease,
+                    patch.object(migration, "management_state", return_value=checkpoint["management"]),
+                    patch.object(migration.image, "install_keys") as install,
+                ):
+                    migration.migrate({"packages": []})
+                    lease.return_value.__enter__.assert_called_once()
+                    install.assert_not_called()
+                verify.assert_called_once_with("radio.local", "expected")
+                calls = [call.args for call in run.call_args_list]
+                paused = (*migration.SERVICES, *migration.ADMISSION)
+                pause = calls.index(("systemctl", "mask", "--runtime", "--now", *paused))
+                install = calls.index((*migration.APT, "--no-download", "install", *pins))
+                resume = calls.index(("systemctl", "unmask", "--runtime", *paused))
+                self.assertLess(pause, install)
+                self.assertLess(install, resume)
+                self.assertIn(("systemctl", "stop", "rpt-advanced-watchdog-renew.timer"), calls[:pause])
+                self.assertFalse(any("rpt-advanced-image-renew.timer" in args for args in calls))
+                self.assertEqual((root / "http").readlink(), migration.HTTP_TARGET)
+
+                # A previously selected alpha35 listener must stop before package replacement.
+                run.reset_mock()
+                checkpoint["external_api"] = True
+                checkpoint["versions"] = ["rpt-advanced-api=0.1.0~alpha1-1"]
+                provision.put_json(root / "pre-api.json", {**checkpoint, "active_revision": "expected"})
+                marker = root / "external-api"
+                marker.touch()
+                with (
+                    patch.object(migration, "management_lease"),
+                    patch.object(migration, "management_state", return_value=checkpoint["management"]),
+                ):
+                    def assert_passive(*args, **kwargs):
+                        if args[0] == "apt-get" and "--no-download" in args:
+                            self.assertTrue(marker.exists())
+                        if args[:2] == ("systemctl", "start"):
+                            self.assertFalse(marker.exists())
+                        return SimpleNamespace(stdout="inactive\n")
+
+                    run.side_effect = assert_passive
+                    migration.migrate({"packages": []})
+                calls = [call.args for call in run.call_args_list]
+                stop = next(i for i, args in enumerate(calls) if args[1] == "mask")
+                self.assertIn("rpt-advanced-api.service", calls[stop])
+                install = calls.index((*migration.APT, "--no-download", "install", *pins))
+                unmask = next(i for i, args in enumerate(calls) if args[1] == "unmask")
+                self.assertIn("rpt-advanced-api.service", calls[unmask])
+                self.assertLess(stop, install)
+                self.assertLess(install, unmask)
+                for unit in ("rpt-advanced", "rpt-advanced-api"):
+                    self.assertIn(("systemctl", "show", "--property=ActiveState", "--value", unit + ".service"),
+                                  calls[install:unmask])
+                self.assertFalse(marker.exists())
+
+    def test_partially_activated_api_stops_migration(self):
+        import migrate_image as migration
+
+        with patch.object(migration, "run") as run:
+            for state in ("active", "activating", "failed", "unknown", ""):
+                run.return_value.stdout = state + "\n"
+                with self.subTest(state=state), self.assertRaisesRegex(ValueError, "rpt-advanced-api.service"):
+                    migration.require_inactive("rpt-advanced-api.service")
 
     def test_activation_waits_for_the_probe_proxy_and_browser_boundary(self):
         import migrate_image as migration
@@ -385,10 +772,12 @@ class FirstBootApt(unittest.TestCase):
                           "active_revision": "9a7a2fa7-6797-437d-a730-940268356408"}}))
 
         revision = "9a7a2fa7-6797-437d-a730-940268356408"
-        with patch.object(migration, "run") as run, patch("time.sleep"):
+        with (patch.object(migration, "run") as run, patch("time.sleep"),
+              patch.object(migration, "active_revision", return_value=revision) as operator):
             run.side_effect = [subprocess.CalledProcessError(1, []), health(False), health(True),
                                result("403"), result("401")]
             migration.verify_activation("radio.local", revision)
+            operator.assert_called_once_with()
             probe, proxy, browser = [call.args for call in run.call_args_list[-3:]]
             self.assertIn("/api/v1/health/", probe)
             self.assertIn("probe-leaf-chain.pem", str(probe))
@@ -403,6 +792,10 @@ class FirstBootApt(unittest.TestCase):
                 run.side_effect = cycle((health(True), result(upstream), result(gate)))
                 with self.subTest(upstream=upstream, gate=gate), self.assertRaisesRegex(ValueError, "ready"):
                     migration.verify_activation("radio.local", revision)
+            operator.return_value = "different"
+            run.side_effect = cycle((health(True), result("403"), result("401")))
+            with self.assertRaisesRegex(ValueError, "ready"):
+                migration.verify_activation("radio.local", revision)
 
     def test_update_and_upgrade_are_retried_then_skipped_after_completion(self):
         update = "-o APT::Update::Error-Mode=any update"
@@ -463,7 +856,7 @@ class ImagerCatalog(unittest.TestCase):
         for counts, success in [([0, 0, 1], True), ([0]*6, False), ([2]*6, False)]:
             with self.subTest(counts=counts):
                 result = subprocess.run(
-                    ["bash", "-c", fixture + code], text=True, timeout=5,
+                    ["bash", "-c", fixture + code], text=True, timeout=5, check=False,
                     input="".join(f"{count}\n" for count in counts),
                 )
                 self.assertEqual(result.returncode == 0, success)
@@ -527,6 +920,20 @@ class ImageInputs(unittest.TestCase):
         self.assertEqual(inputs.PUBLIC_RELEASES[MANAGEMENT], MANAGEMENT_PREFIX)
         inputs.check_management_publisher(inventory)
 
+    def test_api_and_its_signed_providers_are_one_image_cohort(self):
+        inventory = inputs.read_json(ROOT / "inputs/components.json")
+        for name in ("rpt-advanced-api", "librptadvstatus", "librptadvcontrollerapi"):
+            self.assertEqual(inventory.count("cpeter1207/" + name), 1)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "manifest.json"
+            for key, replacement in (("url", "https://example.invalid/wrong.deb"), ("source", "release")):
+                manifest = self.manifest()
+                api = next(row for row in manifest["packages"] if row["package"] == "rpt-advanced-api")
+                api[key] = replacement
+                path.write_text(json.dumps(manifest))
+                with self.assertRaises(ValueError):
+                    validate_release_manifest(path)
+
     def test_management_requires_an_approved_publisher_and_bound_source(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "packages.json"
@@ -551,6 +958,13 @@ class ImageInputs(unittest.TestCase):
             path = Path(directory) / "packages.json"
             for package, version in (
                 (MANAGEMENT, None), (MANAGEMENT, "0.1.0~alpha0-1"),
+                (MANAGEMENT, "0.1.0~alpha3-1"),
+                ("rpt-advanced-api", None), ("rpt-advanced-api", "0.1.0~alpha0-1"),
+                ("rpt-advanced-api", "0.1.0~alpha2-1"),
+                ("librptadvstatus1", None), ("librptadvcontrollerapi1", "0.1.0~alpha1-1"),
+                ("rpt-advanced-watchdog", "0.1.0~alpha3-1"),
+                ("rpt-advanced-watchdog", "0.1.0~alpha2-1"),
+                ("rpt-advanced", "0.1.0~alpha34-1"),
                 ("rpt-advanced", "0.1.0~alpha29-1"),
                 ("rpt-advanced-cli", "0.1.0~alpha31-1"),
                 ("librptadv-product3", "0.1.0~alpha29-1"),
@@ -568,6 +982,40 @@ class ImageInputs(unittest.TestCase):
                 path.write_text(json.dumps(manifest))
                 with self.subTest(package=package, version=version), self.assertRaisesRegex(ValueError, package):
                     validate_release_manifest(path)
+
+    def test_requires_the_split_station_and_its_exact_runtime_set(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "packages.json"
+            manifest = self.manifest()
+            for row in manifest["packages"]:
+                if row["package"] in CONTROLLER_DEBS:
+                    row["version"] = "0.1.0~alpha35-1"
+            path.write_text(json.dumps(manifest))
+            with self.assertRaisesRegex(ValueError, "rpt-advanced"):
+                validate_release_manifest(path)
+            for name in CONTROLLER_DEBS[1:]:
+                for version in (None, "0.1.0~alpha37-1"):
+                    manifest = self.manifest()
+                    rows = manifest["packages"]
+                    row = next(item for item in rows if item["package"] == name)
+                    if version is None:
+                        rows.remove(row)
+                    else:
+                        row["version"] = version
+                    path.write_text(json.dumps(manifest))
+                    with self.subTest(name=name, version=version), self.assertRaisesRegex(ValueError, name):
+                        validate_release_manifest(path)
+
+    def test_api_download_checks_corresponding_source_before_install(self):
+        manifest = self.manifest()
+        manifest["packages"] = [item for item in manifest["packages"] if item["package"] == inputs.API]
+        source = manifest["sources"]["api"]
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            inputs, "fetch_verified", side_effect=ValueError("wrong digest")
+        ) as fetch:
+            with self.assertRaisesRegex(ValueError, "wrong digest"):
+                inputs.fetch_packages(manifest, Path(directory) / "packages")
+            self.assertEqual(fetch.call_args.args[:2], (source["url"], source["sha256"]))
 
     def test_management_archive_must_have_exact_version(self):
         row = next(item for item in self.manifest()["packages"] if item["package"] == MANAGEMENT)
@@ -636,25 +1084,31 @@ class ImageInputs(unittest.TestCase):
     def manifest(self, console="rpt-advanced-web-console", architecture="all"):
         rows = []
         for name, arch, repo in (
-            ("rpt-advanced", "arm64", "rpt_advanced"),
-            ("rpt-advanced-cli", "arm64", "rpt_advanced"),
-            ("librptadv-product3", "arm64", "rpt_advanced"),
+            *((package, "arm64", "rpt_advanced") for package in CONTROLLER_DEBS),
             ("librptadvschedule1", "arm64", "librptadvschedule"),
+            ("librptadvstatus1", "arm64", "librptadvstatus"),
+            ("librptadvcontrollerapi1", "arm64", "librptadvcontrollerapi"),
+            ("rpt-advanced-api", "arm64", "rpt-advanced-api"),
             (MANAGEMENT, "arm64", MANAGEMENT_PUBLISHER.split("/")[1]),
             ("rpt-advanced-console", architecture, console),
             ("rpt-advanced-defaults", "all", "rpt-advanced-defaults"),
             ("rpt-advanced-watchdog", "all", "rpt-advanced-watchdog"),
         ):
             rows.append({
-                "package": name, "version": "0.1.0~alpha30-1", "architecture": arch,
+                "package": name, "version": "0.1.0~alpha36-1", "architecture": arch,
                 "sha256": "a" * 64, "source": "release",
                 "url": f"https://github.com/cpeter1207/{repo}/releases/download/v0.1.0/{name}_{arch}.deb",
             })
         management = next(row for row in rows if row["package"] == MANAGEMENT)
-        management.update(source="management", version="0.1.0~alpha1-1",
-                          url=MANAGEMENT_PREFIX + "v0.1.0-alpha1/rpt-advanced-management_0.1.0.alpha1-1_arm64.deb")
+        management.update(source="management", version="0.1.0~alpha4-1",
+                          url=MANAGEMENT_PREFIX + "v0.1.0-alpha4/rpt-advanced-management_0.1.0.alpha4-1_arm64.deb")
+        api = next(row for row in rows if row["package"] == "rpt-advanced-api")
+        api.update(source="api", version="0.1.0~alpha3-1",
+                   url=inputs.PUBLIC_RELEASES[inputs.API] + "v0.1.0-alpha3/rpt-advanced-api_arm64.deb")
+        next(row for row in rows if row["package"] == "rpt-advanced-watchdog")["version"] = "0.1.0~alpha4-1"
         return {"packages": rows, "sources": {
-            "management": {"url": MANAGEMENT_PREFIX + "v0.1.0-alpha1/rpt-advanced-management-0.1.0-alpha1.tar.gz",
+            "api": {"url": api["url"].rsplit("/", 1)[0] + "/api.tar.gz", "sha256": "d" * 64},
+            "management": {"url": MANAGEMENT_PREFIX + "v0.1.0-alpha4/rpt-advanced-management-0.1.0-alpha4.tar.gz",
                            "sha256": "c" * 64},
             "release": {"url": "https://example.invalid/source.tar.gz", "sha256": "b" * 64}
         }}
@@ -774,12 +1228,21 @@ class ImageInputs(unittest.TestCase):
                 provision.configure_controller("store-id", "radio.local", "owner", "recovered")
                 document = json.loads(provision.SERVICE.read_text())
                 self.assertEqual(document["write_key_id"], "recovered")
+                self.assertTrue(document["refresh_client_pins"])
                 self.assertIn({"identity": "appliance-management-probe", "leaf_certificate": "probe-leaf"},
                               document["clients"])
                 self.assertIn("RPT_ADVANCED_MANAGEMENT_ISSUER=https://radio.local/oidc\n",
                               (config / "accounts.env").read_text())
                 environment = (dropins / "rpt-advanced.service.d/image-credentials.conf").read_text()
                 self.assertIn("rpt-advanced.tls.probe-leaf:", environment)
+                self.assertNotIn("server-key", environment)
+                self.assertNotIn("client-key", environment)
+                api = (dropins / "rpt-advanced-api.service.d/image-credentials.conf").read_text()
+                self.assertIn("rpt-advanced.tls.server-key:", api)
+                self.assertIn("rpt-advanced.tls.proxy-leaf:", api)
+                self.assertNotIn("rpt-advanced.aead", api)
+                self.assertNotIn("backup-key", api)
+                self.assertNotIn("client-key", api)
                 self.assertIn("rpt-advanced.aead.recovered:", environment)
                 self.assertIn("rpt-advanced.aead.older:", environment)
                 self.assertNotIn("backup-key", environment)
@@ -792,8 +1255,23 @@ class ImageInputs(unittest.TestCase):
 
     def test_image_contract_requires_watchdog_and_management_before_first_boot(self):
         units = ROOT / "overlay/etc/systemd/system"
+        station = (units / "rpt-advanced.service.d/image-order.conf").read_text()
+        self.assertIn("Requires=rpt-advanced-image-provision.service", station)
+        self.assertNotIn("rpt-advanced-accounts.service", station)
+        self.assertNotIn("RPT_ADVANCED_EXTERNAL_API", station)
+        self.assertIn("ExecStopPost=/usr/bin/rm -f /run/rpt-advanced-control/api.sock", station)
+        self.assertNotIn("ReadWritePaths=", station)
+        for selector in ("STATION_PROBE", "STATION_RECOVERY"):
+            self.assertIn("RPT_ADVANCED_" + selector + "=1", station)
+        api = (units / "rpt-advanced-api.service.d/image-order.conf").read_text()
+        self.assertIn("Wants=rpt-advanced-accounts.service", api)
+        self.assertIn("Requires=rpt-advanced-image-provision.service", api)
+        self.assertNotIn("Requires=rpt-advanced.service", api)
         self.assertEqual(list(units.glob("rpt-advanced-image-renew.*")), [])
         build = (ROOT / "scripts/build-image.sh").read_text()
+        before, enabled = build.split('sudo systemctl --root="$target" enable ', 1)
+        self.assertIn('is-enabled rpt-advanced-api.service) == disabled', before)
+        self.assertIn("rpt-advanced-api.service", enabled.split("\n\n", 1)[0])
         for item in ("nfs-common", "cifs-utils", "rclone", "fuse3", "rpt-advanced-management.service",
                      "rpt-advanced-management-job.socket", "rpt-advanced-management-destination.service",
                      "rpt-advanced-management-tick.timer", "rpt-advanced-management-finish.service",
@@ -803,6 +1281,7 @@ class ImageInputs(unittest.TestCase):
         self.assertIn("/usr/share/rpt-advanced-management/nginx/server.conf", template)
         watchdog = json.loads((ROOT / "inputs/watchdog.json").read_text())
         self.assertIn({"unit": "rpt-advanced-management.service"}, watchdog["services"])
+        self.assertIn({"unit": "rpt-advanced-api.service"}, watchdog["services"])
         leaves = {Path(item["path"]).name for item in watchdog["certificates"]
                   if "/image-credentials/active/" in item["path"]}
         self.assertTrue({"probe-leaf.pem", "server-leaf.pem", "appliance-leaf.pem",
@@ -811,11 +1290,20 @@ class ImageInputs(unittest.TestCase):
     def test_disposable_guest_exercises_management_across_independent_restarts(self):
         smoke = (ROOT / "scripts/smoke-image.sh").read_text()
         for step in (
-            "verify-signed", "rpt-advanced-watchdog-renew.timer",
+            "sudo test ! -e /etc/rpt_advanced/external-api",
+            "sudo test -f \"$listener/rpt-advanced.tls.api-profile\"",
+            "verify-signed", "verify-plan", "rpt-advanced-watchdog-renew.timer",
             "/usr/libexec/rpt-advanced-watchdog/pki.py renew --force",
+            '/proc/$pid/root/run/credentials/$1', 'rpt-advanced.aead.image-key-1',
+            'test "$(invocation rpt-advanced)" = "$station"',
+            'test "$(invocation rpt-advanced-api)" != "$listener"',
+            'test "$(revision)" = "$before"', '--cert /proc/self/fd/3',
+            'test "$old_status" = 403', 'test "$old_status" = 401',
             "browser_sign_in submit", "systemctl restart rpt-advanced-management.service",
             "browser_sign_in receipt", "systemctl stop rpt-advanced.service",
             "browser_sign_in offline", "systemctl stop rpt-advanced-management.service",
+            "systemctl stop rpt-advanced-api.service", "systemctl start rpt-advanced-api.service",
+            "systemctl reload rpt-advanced.service", "browser_sign_in accounts",
             "systemctl is-active --quiet rpt-advanced-management.service",
             "sudo mountpoint --quiet /mnt/rpt-advanced-backups &&",
             'test "$proxy_status" = 403',
@@ -823,7 +1311,26 @@ class ImageInputs(unittest.TestCase):
         ):
             self.assertIn(step, smoke)
         self.assertNotIn("provision.py renew", smoke)
+        unavailable = smoke.split("systemctl stop rpt-advanced-api.service", 1)[1].split(
+            "systemctl start rpt-advanced-api.service", 1)[0]
+        self.assertIn("browser_sign_in offline", unavailable)
+        self.assertIn("systemctl reload rpt-advanced.service", unavailable)
+        self.assertIn("/run/rpt-advanced-control/api.sock", unavailable)
+        self.assertIn("errno.ECONNREFUSED", unavailable)
+        crash = smoke.split("systemctl kill --kill-whom=main --signal=SIGKILL rpt-advanced.service", 1)
+        self.assertEqual(len(crash), 2)
+        restarted = crash[1].split("PASS: station restarted", 1)[0]
+        for step in ('test "$after" != "$before"', 'test "$recovered" = "$saved"',
+                     'test -S /run/rpt-advanced-control/api.sock',
+                     'test "$(invocation rpt-advanced-api)" = "$listener"'):
+            self.assertIn(step, restarted)
+        self.assertIn('state["active_revision"] != state["desired_revision"]', smoke)
+        self.assertIn('state["historical_activation"] != "confirmed"', smoke)
+        self.assertNotIn('state["ready"]', smoke)
         login = (ROOT / "scripts/smoke-login.py").read_text()
+        for step in ('"stop", "rpt-advanced-accounts.service"', '"start", "rpt-advanced-accounts.service"',
+                     "error.code not in (401, 403, 503)"):
+            self.assertIn(step, login)
         for step in ("/api/v1/management/", "rpt:operations", "create_backup", "X-CSRF-Token"):
             self.assertIn(step, login)
 
@@ -841,13 +1348,77 @@ class ImageInputs(unittest.TestCase):
             {"rpt-advanced", "rpt-advanced-cli", "librptadv-control-standalone-adapter1"},
         )
 
+    def test_upgrade_rejects_asterisk_and_checks_what_apt_selected(self):
+        packages = self.manifest()["packages"]
+        for name, version in (
+            ("rpt-advanced", "0.1.0~alpha37-1"),
+            ("rpt-advanced-defaults", "0.0.1-1"),
+            ("app-rpt-advanced", "0.1.0~alpha36-1"),
+            ("librptadv-control-asterisk-adapter1", "0.1.0~alpha36-1"),
+        ):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, name):
+                inputs.check_install_plan(packages, f"Inst {name}:arm64 [0] ({version} project [arm64])")
+        inputs.check_install_plan(packages, "Inst rpt-advanced-defaults [0.1] (1.0.1-1 project [all])")
+        inputs.check_install_plan(packages, "0 upgraded, 0 newly installed.")
+
+    def test_manual_standalone_manifest_rejects_asterisk_even_with_a_complete_station(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "packages.json"
+            for name in ("app-rpt-advanced", "librptadv-control-asterisk-adapter1"):
+                manifest = self.manifest()
+                manifest["packages"].append(dict(
+                    manifest["packages"][0], package=name, version="0.1.0~alpha35-1",
+                    url=f"https://example.invalid/{name}_arm64.deb",
+                ))
+                path.write_text(json.dumps(manifest))
+                with self.subTest(name=name), self.assertRaisesRegex(ValueError, name):
+                    validate_release_manifest(path)
+
+    def test_clean_install_checks_signed_pins_without_installed_project_packages(self):
+        manifest = self.manifest()
+        pins = [f"{p['package']}={p['version']}" for p in manifest["packages"]
+                if p["package"] in inputs.MINIMUM]
+        with tempfile.TemporaryDirectory() as directory:
+            status = Path(directory) / "status"
+            base = "Package: base-files\nStatus: install ok installed\nVersion: 13\n\n"
+            original = base + "Package: rpt-advanced\nStatus: install ok installed\nVersion: 1\n"
+            status.write_text(original)
+
+            def solve(command, **kwargs):
+                self.assertIn("--simulate", command)
+                self.assertIn("--no-remove", command)
+                self.assertIn("--no-install-recommends", command)
+                self.assertEqual(set(command[command.index("install") + 1:]), set(pins) | {"rpt-advanced-defaults"})
+                isolated = next(arg.split("=", 1)[1] for arg in command
+                                if arg.startswith("Dir::State::status="))
+                self.assertEqual(Path(isolated).read_text().strip(), base.strip())
+                return plan
+
+            with patch.object(inputs.subprocess, "check_output", side_effect=solve):
+                plan = "".join(f"Inst {p['package']} ({p['version']} project)\n" for p in manifest["packages"])
+                inputs.verify_clean_install(manifest, pins, status)
+                plan = ""
+                with self.assertRaisesRegex(ValueError, "missing"):
+                    inputs.verify_clean_install(manifest, pins, status)
+                for name in ("app-rpt-advanced", "librptadv-control-asterisk-adapter1"):
+                    plan = f"Inst {name}:arm64 (0.1.0~alpha36-1 project [arm64])\n"
+                    with self.subTest(name=name), self.assertRaisesRegex(ValueError, name):
+                        inputs.verify_clean_install(manifest, pins, status)
+                self.assertEqual(status.read_text(), original)
+                status.write_text(original + "\nPackage: app-rpt-advanced\nStatus: install ok installed\n")
+                with self.assertRaisesRegex(ValueError, "app-rpt-advanced"):
+                    inputs.verify_clean_install(manifest, pins, status)
+
     def test_release_dispatch_pins_the_requested_component(self):
         controller = "cpeter1207/rpt_advanced"
         console = "cpeter1207/rpt-advanced-web-console"
         defaults = "cpeter1207/rpt-advanced-defaults"
         watchdog = "cpeter1207/rpt-advanced-watchdog"
         pins = {controller: "v0.1.0", console: "v0.2.0", defaults: "v1.0.0", watchdog: "v0.1.0-alpha1"}
-        pins.update({MANAGEMENT_PUBLISHER: "v0.1.0-alpha1", "cpeter1207/librptadvschedule": "v0.1.0-alpha3"})
+        pins.update({MANAGEMENT_PUBLISHER: "v0.1.0-alpha4", "cpeter1207/librptadvschedule": "v0.1.0-alpha3",
+                     "cpeter1207/librptadvstatus": "v0.1.0-alpha1",
+                     "cpeter1207/librptadvcontrollerapi": "v0.1.0-alpha2",
+                     "cpeter1207/rpt-advanced-api": "v0.1.0-alpha1"})
         manifest = self.manifest()
         requested = {
             "repository": controller, "tag": pins[controller],
@@ -892,13 +1463,15 @@ class ImageInputs(unittest.TestCase):
             self.assertEqual(cohort[console]["tag"], "v0.2.0")
             self.assertEqual(cohort[defaults]["tag"], "v1.0.0")
             self.assertEqual(cohort[watchdog]["tag"], "v0.1.0-alpha1")
-            self.assertEqual(cohort[MANAGEMENT_PUBLISHER]["tag"], "v0.1.0-alpha1")
+            self.assertEqual(cohort[MANAGEMENT_PUBLISHER]["tag"], "v0.1.0-alpha4")
+            self.assertEqual(cohort["cpeter1207/rpt-advanced-api"]["tag"], "v0.1.0-alpha1")
             self.assertEqual({row["package"] for row in packages["packages"]},
                              {row["package"] for row in manifest["packages"]})
             self.assertEqual(set(packages["sources"]), {
                 "cpeter1207.rpt_advanced", "cpeter1207.rpt-advanced-web-console",
                 "cpeter1207.rpt-advanced-defaults", "cpeter1207.rpt-advanced-watchdog",
                 "cpeter1207.rpt-advanced-management-releases", "cpeter1207.librptadvschedule",
+                "cpeter1207.rpt-advanced-api", "cpeter1207.librptadvstatus", "cpeter1207.librptadvcontrollerapi",
             })
             with self.assertRaisesRegex(ValueError, "digest mismatch"):
                 release.resolve(list(pins), dict(requested, manifest_sha256="b" * 64))

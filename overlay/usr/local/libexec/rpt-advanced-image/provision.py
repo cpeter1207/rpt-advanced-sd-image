@@ -28,6 +28,12 @@ CLI = CONFIG / "cli"
 BACKUP_KEY = "rpt-advanced.backup-key"
 STORE_PREFIX = "rpt-advanced.aead."
 PROBE = {"identity": "appliance-management-probe", "leaf_certificate": "probe-leaf"}
+CLIENTS = [
+    {"identity": "operator-cli", "leaf_certificate": "operator-leaf"},
+    PROBE,
+    {"identity": "console-proxy", "leaf_certificate": "proxy-leaf",
+     "browser_principal_proxy": True},
+]
 
 
 def run(*args, **kwargs):
@@ -152,12 +158,8 @@ def configure_controller(identity, host, owner, key_id):
         "server_chain": ["server-leaf", "issuer"],
         "server_key": "server-key",
         "client_issuers": ["client-ca"],
-        "clients": [
-            {"identity": "operator-cli", "leaf_certificate": "operator-leaf"},
-            PROBE,
-            {"identity": "console-proxy", "leaf_certificate": "proxy-leaf",
-             "browser_principal_proxy": True},
-        ],
+        "refresh_client_pins": True,
+        "clients": CLIENTS,
         "access": {
             "account_socket": "/run/rpt-advanced-accounts/admin.sock",
             "issuer": origin + "/oidc",
@@ -173,21 +175,32 @@ def configure_controller(identity, host, owner, key_id):
     put_json(SERVICE, document, mode=0o640, group="rpt-advanced")
 
 
+def enable_station_channels():
+    """Allow management to probe and recover the station while HTTPS is down."""
+    directory(MANAGEMENT, 0o700)
+    for marker in ("station-probe", "station-recovery"):
+        write(MANAGEMENT / marker, "")
+
+
 def controller_credentials(keys):
-    dropin = SYSTEMD / "rpt-advanced.service.d"
-    directory(dropin, 0o755)
-    imports = [
+    tls = [
         f"LoadCredential=rpt-advanced.tls.{name}:{CREDENTIALS / 'active' / (name + '.der')}"
-        for name in ("server-leaf", "issuer", "server-key", "client-ca", "operator-leaf", "proxy-leaf", "probe-leaf")
+        for name in ("client-ca", "operator-leaf", "proxy-leaf", "probe-leaf")
     ]
+    api = tls + [
+        f"LoadCredential=rpt-advanced.tls.{name}:{CREDENTIALS / 'active' / (name + '.der')}"
+        for name in ("server-leaf", "issuer", "server-key")
+    ]
+    station = tls.copy()
     for name in keys:
         if not name.startswith(STORE_PREFIX) or not valid_key_id(name[len(STORE_PREFIX):]):
             raise ValueError("invalid appliance key name")
         check_key(CREDENTIALS / name)
-        imports.append(f"LoadCredential={name}:{CREDENTIALS / name}")
-    imports.extend(f"LoadCredential=rpt-advanced.cli.{name}:{CLI / source}" for name, source in
-                   (("server-ca", "server-ca.pem"), ("client-cert", "client.pem"), ("client-key", "client.key")))
-    write(dropin / "image-credentials.conf", "[Service]\n" + "\n".join(imports) + "\n", 0o644)
+        station.append(f"LoadCredential={name}:{CREDENTIALS / name}")
+    for unit, imports in (("rpt-advanced", station), ("rpt-advanced-api", api)):
+        dropin = SYSTEMD / f"{unit}.service.d"
+        directory(dropin, 0o755)
+        write(dropin / "image-credentials.conf", "[Service]\n" + "\n".join(imports) + "\n", 0o644)
 
 
 def configure_console(host):
@@ -289,6 +302,7 @@ def main():
     directory(STORE.parent, 0o700)
     controller = pwd.getpwnam("rpt-advanced")
     os.chown(STORE.parent, controller.pw_uid, controller.pw_gid)
+    enable_station_channels()
     run("/usr/bin/python3", "-I", WATCHDOG, "bootstrap")
     install_keys(recovered)
     worker_credentials()
