@@ -1,6 +1,6 @@
 #!/usr/bin/python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Stage the external API on an enrolled clone and verify the preserved original."""
+"""Stage API or gateway packages on an enrolled clone and verify the original."""
 
 import argparse
 import fcntl
@@ -128,8 +128,10 @@ def active_revision():
 
 
 def checkpoint_path():
-    # Retain any earlier checkpoint made before management was enabled.
+    # Successive migrations must not overwrite an earlier rollback record.
     if (image.MANAGEMENT / "enabled").is_file():
+        if f"rpt-advanced={inputs.SPLIT_STATION}" in versions(("rpt-advanced",)):
+            return CHECKPOINT.with_name("pre-gateways.json")
         return CHECKPOINT.with_name("pre-api.json")
     return CHECKPOINT
 
@@ -211,19 +213,27 @@ def snapshot():
     pins = versions(packages, optional=optional)
     old = dict(pin.split("=", 1) for pin in pins)
     station = old["rpt-advanced"]
-    require(subprocess.run(["dpkg", "--compare-versions", station, "lt", inputs.SPLIT_STATION]).returncode == 0,
-            "controller already requires the separate API")
     require(all(old[name] == station for name in inputs.STATION_PACKAGES),
             "original controller packages do not match")
-    require(subprocess.run(["dpkg", "--compare-versions", old["rpt-advanced-watchdog"],
-                            "lt", "0.1.0~alpha4-1"]).returncode == 0,
-            "watchdog requires the separate API")
+    if station == inputs.SPLIT_STATION:
+        require("management" in extra and all((image.MANAGEMENT / name).is_file()
+                for name in ("station-probe", "station-recovery")),
+                "controller already requires the separate API and must be enrolled before migration")
+        require(inputs.MINIMUM.keys() <= old.keys(), "incomplete separate API packages")
+        inputs.check_cohort(old, inputs.MINIMUM)
+        extra["api_required"] = True
+    else:
+        require(subprocess.run(["dpkg", "--compare-versions", station, "lt", inputs.SPLIT_STATION]).returncode == 0,
+                "unsupported original controller version")
+        require(subprocess.run(["dpkg", "--compare-versions", old["rpt-advanced-watchdog"],
+                                "lt", "0.1.0~alpha4-1"]).returncode == 0,
+                "watchdog requires the separate API")
     # Only the transitional alpha35 image used a selector. Keep it on the
     # rollback card, and quiesce the existing listener on its clone.
     marker = image.CONFIG / "external-api"
     selected = marker.exists()
     require(not marker.is_symlink() and (not selected or (
-        marker.is_file() and inputs.API in old and
+        station != inputs.SPLIT_STATION and marker.is_file() and inputs.API in old and
         subprocess.run(["dpkg", "--compare-versions", station, "ge", "0.1.0~alpha35-1"]).returncode == 0
     )), "unexpected external API selection")
     service = read_json(image.SERVICE)
@@ -265,7 +275,7 @@ def verify_original(previous, *, stopped=False, wait=False):
                 time.sleep(1)
     current = {**snapshot(), "active_revision": revision}
     # Checkpoints made before gateway extraction never recorded these versions.
-    if "provider_versions" not in previous:
+    if "provider_versions" not in previous and not current.get("api_required"):
         current.pop("provider_versions", None)
     require(
         previous == current,
@@ -342,16 +352,24 @@ def verify_cache(packages, cache=Path("/var/cache/apt/archives")):
         inputs.check_providers(name, path, minimum)
 
 
+def install_plan(manifest, pins, *options):
+    plan = run(*APT, "--simulate", *options, "install", *pins, stdout=subprocess.PIPE, text=True,
+               env=dict(os.environ, LC_ALL="C")).stdout
+    selected = inputs.check_install_plan(manifest["packages"], plan)
+    # --reinstall must select every pin, including packages already up to date.
+    missing = set(pins) - {f"{name.partition(':')[0]}={version}" for name, version in selected.items()}
+    require(not missing, f"missing from migration plan: {', '.join(sorted(missing))}")
+    return selected
+
+
 def stage(manifest):
     """All candidates and downloads must be present before the first service stop."""
     run("apt-get", "-o", "APT::Update::Error-Mode=any", "update")
     pins = inputs.signed_candidates(manifest)
-    plan = run(*APT, "--simulate", "install", *pins, stdout=subprocess.PIPE, text=True,
-               env=dict(os.environ, LC_ALL="C")).stdout
-    inputs.check_install_plan(manifest["packages"], plan)
+    selected = install_plan(manifest, pins)
     run(*APT, "--download-only", "install", *pins)
     verify_cache(manifest["packages"])
-    return pins
+    return pins, selected
 
 
 def verify_activation(host, expected):
@@ -433,6 +451,12 @@ def require_inactive(unit):
 def migrate(manifest):
     checkpoint = read_json(checkpoint_path())
     verify_original(checkpoint)
+    if checkpoint.get("api_required"):
+        target = {item["package"]: item["version"] for item in manifest["packages"]}
+        require(inputs.GATEWAY_PACKAGES.keys() <= target.keys() and
+                subprocess.run(["dpkg", "--compare-versions", target["rpt-advanced"],
+                                "gt", inputs.SPLIT_STATION]).returncode == 0,
+                "expected a newer controller with the complete gateway set")
     enrolled = "management" in checkpoint
     accounts = image.CONFIG / "accounts.env"
     service, site, env, watch = configure(
@@ -445,13 +469,13 @@ def migrate(manifest):
     if not enrolled:
         require(not HTTP.exists() and not HTTP.is_symlink(), "existing management ingress")
     paused = SERVICES + (ADMISSION if enrolled else ())
-    if checkpoint["external_api"]:
+    if checkpoint["external_api"] or checkpoint.get("api_required"):
         paused += ("rpt-advanced-api.service",)
     elif any(pin.startswith(inputs.API + "=") for pin in checkpoint["versions"]):
         require_inactive("rpt-advanced-api.service")
     for unit in (*paused, *SIGN_IN):
         run("systemctl", "is-active", "--quiet", unit)
-    pins = stage(manifest)
+    pins, selected = stage(manifest)
     # Recheck under both leases after downloads. Never interrupt an active job.
     with management_lease() if enrolled else nullcontext():
         verify_original(checkpoint)
@@ -472,6 +496,7 @@ def migrate(manifest):
         verify_original(checkpoint, stopped=True)
         require(inputs.signed_candidates(manifest) == pins, "cohort changed during staging")
         verify_cache(manifest["packages"])
+        require(install_plan(manifest, pins, "--no-download") == selected, "APT plan changed during staging")
         run(*APT, "--no-download", "install", *pins)
         require_inactive("rpt-advanced.service")
         require_inactive("rpt-advanced-api.service")
@@ -552,7 +577,9 @@ def main():
     if args.action == "checkpoint":
         require(not record.exists(), "original checkpoint already exists")
         with management_lease() if record != CHECKPOINT else nullcontext():
-            image.put_json(record, {**snapshot(), "active_revision": active_revision()})
+            state = {**snapshot(), "active_revision": active_revision()}
+            require(record == checkpoint_path(), "original package selection changed")
+            image.put_json(record, state, create_only=True)
         print(
             "Power down and preserve this card offline. Run migrate-clone on a copy only."
         )

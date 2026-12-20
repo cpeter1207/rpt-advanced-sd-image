@@ -248,6 +248,21 @@ class ManagementSmoke(unittest.TestCase):
 
 
 class FirstBootApt(unittest.TestCase):
+    @staticmethod
+    def install_plan(pins):
+        return "".join(f"Inst {name} ({version} project)\n" for name, version in
+                       (pin.split("=", 1) for pin in pins))
+
+    def test_checkpoint_publication_cannot_replace_an_existing_record(self):
+        with tempfile.TemporaryDirectory() as directory:
+            record = Path(directory) / "pre-gateways.json"
+            provision.put_json(record, {"revision": "original"}, create_only=True)
+            initial = record.read_bytes()
+            with self.assertRaises(FileExistsError):
+                provision.put_json(record, {"revision": "later"}, create_only=True)
+            self.assertEqual(record.read_bytes(), initial)
+            self.assertEqual(record.stat().st_mode & 0o777, 0o600)
+
     def test_bootstrap_requires_a_new_image_marker_even_with_old_identity(self):
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory)
@@ -359,6 +374,9 @@ class FirstBootApt(unittest.TestCase):
                     with patch.dict(packages, {name: changed}), self.assertRaisesRegex(ValueError, message):
                         migration.snapshot()
                 with patch.dict(packages, inputs.MINIMUM), self.assertRaisesRegex(ValueError, "already"):
+                    migration.snapshot()
+                future = dict.fromkeys(CONTROLLER_DEBS, "0.2.0-1")
+                with patch.dict(packages, future), self.assertRaisesRegex(ValueError, "unsupported original"):
                     migration.snapshot()
                 (root / "enabled").touch()
                 with self.assertRaisesRegex(ValueError, "management ingress"):
@@ -496,6 +514,44 @@ class FirstBootApt(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "changed"):
                     migration.verify_original({**selected, "active_revision": "original"})
 
+                # Keep the alpha35 record when the enrolled API image is cloned again.
+                (root / "pre-api.json").write_text("retained")
+                versions.return_value = [f"{name}={version}" for name, version in inputs.MINIMUM.items()]
+                for name in ("station-probe", "station-recovery"):
+                    (root / name).touch()
+                self.assertEqual(migration.checkpoint_path(), root / "pre-gateways.json")
+                expected = {**migration.snapshot(), "active_revision": "original"}
+                self.assertTrue(expected["api_required"])
+                self.assertFalse(expected["external_api"])
+                migration.verify_original(expected)
+                self.assertEqual((root / "pre-api.json").read_text(), "retained")
+                with self.assertRaisesRegex(ValueError, "changed"):
+                    migration.verify_original({k: v for k, v in expected.items() if k != "provider_versions"})
+                versions.return_value.append("rpt-advanced-phone-gateway=0.1.0~alpha2-1")
+                with self.assertRaisesRegex(ValueError, "changed"):
+                    migration.verify_original(expected)
+                (root / "external-api").touch()
+                with self.assertRaisesRegex(ValueError, "external API"):
+                    migration.snapshot()
+                (root / "external-api").unlink()
+                for missing in ("station-probe", "station-recovery", "enabled"):
+                    (root / missing).unlink()
+                    with self.subTest(missing=missing), self.assertRaisesRegex(ValueError, "enrolled"):
+                        migration.snapshot()
+                    (root / missing).touch()
+                for missing in inputs.API_PACKAGES:
+                    pins = versions.return_value
+                    versions.return_value = [pin for pin in pins if not pin.startswith(missing + "=")]
+                    with self.subTest(missing=missing), self.assertRaisesRegex(ValueError, "API"):
+                        migration.snapshot()
+                    versions.return_value = pins
+                versions.return_value = [
+                    "rpt-advanced-watchdog=0.1.0~alpha3-1" if pin.startswith("rpt-advanced-watchdog=")
+                    else pin for pin in versions.return_value
+                ]
+                with self.assertRaisesRegex(ValueError, "watchdog"):
+                    migration.snapshot()
+
     def test_migration_preserves_local_settings_and_rejects_an_identity_mismatch(self):
         import migrate_image
 
@@ -531,10 +587,11 @@ class FirstBootApt(unittest.TestCase):
         import migrate_image
 
         pins = [f"{name}={version}" for name, version in inputs.MINIMUM.items()]
-        with patch.object(migrate_image, "run") as run, patch.object(
-                inputs, "signed_candidates", return_value=pins) as check:
-            run.return_value.stdout = ""
-            migrate_image.stage({"packages": []})
+        manifest = {"packages": [{"package": name, "version": version} for name, version in inputs.MINIMUM.items()]}
+        with (patch.object(migrate_image, "run") as run, patch.object(migrate_image, "verify_cache"),
+              patch.object(inputs, "signed_candidates", return_value=pins) as check):
+            run.return_value.stdout = self.install_plan(pins)
+            migrate_image.stage(manifest)
             check.assert_called_once()
             apt = [call.args for call in run.call_args_list]
             self.assertEqual(len(apt), 3)
@@ -548,12 +605,17 @@ class FirstBootApt(unittest.TestCase):
             run.reset_mock()
             run.return_value.stdout = "Inst app-rpt-advanced (0.1.0~alpha36-1 project [arm64])"
             with self.assertRaisesRegex(ValueError, "app-rpt-advanced"):
-                migrate_image.stage({"packages": []})
+                migrate_image.stage(manifest)
+            self.assertEqual(run.call_count, 2)
+            run.reset_mock()
+            run.return_value.stdout = self.install_plan(pins[:-1])
+            with self.assertRaisesRegex(ValueError, "missing"):
+                migrate_image.stage(manifest)
             self.assertEqual(run.call_count, 2)
             run.reset_mock()
             check.side_effect = ValueError("held")
             with self.assertRaisesRegex(ValueError, "held"):
-                migrate_image.stage({"packages": []})
+                migrate_image.stage(manifest)
             self.assertEqual(run.call_count, 1)
 
     def test_migration_rechecks_cached_debian_bytes_and_old_keys(self):
@@ -669,6 +731,7 @@ class FirstBootApt(unittest.TestCase):
             provision.write(root / "nginx", "include /usr/share/rpt-advanced/nginx/controller-server.conf;\n")
             provision.write(root / "accounts.env", "RPT_ADVANCED_ACCOUNT_OWNERS=first\n")
             pins = [f"{name}={version}" for name, version in inputs.MINIMUM.items()]
+            baseline = {"packages": [{"package": name, "version": version} for name, version in inputs.MINIMUM.items()]}
             with (
                 patch.multiple(migration, CHECKPOINT=root / "previous", NGINX=root / "nginx",
                                WATCHDOG=root / "watchdog", HTTP=root / "http", INSTALLED=root / "provision.py"),
@@ -676,29 +739,37 @@ class FirstBootApt(unittest.TestCase):
                                MANAGEMENT=root, SYSTEMD=root / "units", CREDENTIALS=keys),
                 patch.object(migration, "snapshot", return_value=checkpoint),
                 patch.object(migration, "active_revision", return_value="expected"),
+                patch.object(migration, "verify_cache"),
                 patch.object(migration, "run") as run,
                 patch.object(migration, "verify_activation") as verify,
-                patch.object(migration, "versions", return_value=pins),
+                patch.object(migration, "versions", side_effect=lambda names:
+                             ["rpt-advanced=0.1.0~alpha35-1"] if names == ("rpt-advanced",) else pins),
                 patch.object(migration, "helper") as owner,
                 patch.object(migration, "ca_digest", return_value="changed") as digest,
                 patch.object(inputs, "signed_candidates", return_value=pins),
                 patch.object(provision.os, "chown"), patch.object(provision.grp, "getgrnam"),
             ):
+                def respond(*args, **kwargs):
+                    if "--simulate" in args:
+                        return SimpleNamespace(stdout=self.install_plan(args[args.index("install") + 1:]))
+                    return run.return_value
+
+                run.side_effect = respond
                 run.return_value.stdout = "activating\n"
                 with self.assertRaisesRegex(ValueError, "renewal"):
-                    migration.migrate({"packages": []})
+                    migration.migrate(baseline)
                 self.assertNotIn("mask", [command.args[1] for command in run.call_args_list])
                 run.return_value.stdout = "inactive\n"
                 with self.assertRaisesRegex(ValueError, "CA changed"):
-                    migration.migrate({"packages": []})
+                    migration.migrate(baseline)
                 self.assertFalse((root / "enabled").exists())
                 verify.assert_not_called()
                 digest.return_value = "retained"
                 with patch.object(migration, "key_digests", return_value={store: "changed"}), \
                         self.assertRaisesRegex(ValueError, "store keys changed"):
-                    migration.migrate({"packages": []})
+                    migration.migrate(baseline)
                 self.assertFalse((root / "enabled").exists())
-                migration.migrate({"packages": []})
+                migration.migrate(baseline)
                 owner.assert_called_with(MANAGEMENT)
                 verify.assert_called_once_with("radio.local", "expected")
                 self.assertTrue((root / "enabled").is_file())
@@ -732,7 +803,7 @@ class FirstBootApt(unittest.TestCase):
                     patch.object(migration, "management_state", return_value=checkpoint["management"]),
                     patch.object(migration.image, "install_keys") as install,
                 ):
-                    migration.migrate({"packages": []})
+                    migration.migrate(baseline)
                     lease.return_value.__enter__.assert_called_once()
                     install.assert_not_called()
                 verify.assert_called_once_with("radio.local", "expected")
@@ -763,10 +834,10 @@ class FirstBootApt(unittest.TestCase):
                             self.assertTrue(marker.exists())
                         if args[:2] == ("systemctl", "start"):
                             self.assertFalse(marker.exists())
-                        return SimpleNamespace(stdout="inactive\n")
+                        return respond(*args, **kwargs)
 
                     run.side_effect = assert_passive
-                    migration.migrate({"packages": []})
+                    migration.migrate(baseline)
                 calls = [call.args for call in run.call_args_list]
                 stop = next(i for i, args in enumerate(calls) if args[1] == "mask")
                 self.assertIn("rpt-advanced-api.service", calls[stop])
@@ -779,6 +850,60 @@ class FirstBootApt(unittest.TestCase):
                     self.assertIn(("systemctl", "show", "--property=ActiveState", "--value", unit + ".service"),
                                   calls[install:unmask])
                 self.assertFalse(marker.exists())
+
+                # The alpha36 API is active without the retired selector. Pause
+                # it during the package handoff and retain the older checkpoint.
+                previous = (root / "pre-api.json").read_bytes()
+                checkpoint.update(external_api=False, api_required=True, versions=pins.copy(), provider_versions=[])
+                provision.put_json(root / "pre-gateways.json", {**checkpoint, "active_revision": "expected"})
+                target = {**inputs.MINIMUM, **{name: floor for name, (_, floor) in inputs.GATEWAY_PACKAGES.items()}}
+                target.update(dict.fromkeys(inputs.STATION_PACKAGES, "0.1.0~alpha37-1"))
+                manifest = {"packages": [{"package": name, "version": version} for name, version in target.items()]}
+                updated = [f"{name}={version}" for name, version in target.items()]
+                run.reset_mock()
+                run.side_effect = None
+                verify.reset_mock()
+                with (
+                    patch.object(migration, "management_lease"),
+                    patch.object(migration, "management_state", return_value=checkpoint["management"]),
+                    patch.object(migration, "versions", side_effect=lambda names:
+                                 pins if names == ("rpt-advanced",) else updated),
+                    patch.object(inputs, "signed_candidates", return_value=updated),
+                ):
+                    for invalid in (manifest["packages"][:-1], [
+                        {**item, "version": inputs.SPLIT_STATION} if item["package"] == "rpt-advanced"
+                        else item for item in manifest["packages"]
+                    ]):
+                        with self.assertRaisesRegex(ValueError, "gateway"):
+                            migration.migrate({"packages": invalid})
+                    run.assert_not_called()
+                    run.return_value.stdout = "inactive\n"
+
+                    def changed_plan(*args, **kwargs):
+                        result = respond(*args, **kwargs)
+                        if "--simulate" in args and "--no-download" in args:
+                            result.stdout += "Inst libexample1 (1.0 Debian)\n"
+                        return result
+
+                    run.side_effect = changed_plan
+                    with self.assertRaisesRegex(ValueError, "plan changed"):
+                        migration.migrate(manifest)
+                    self.assertNotIn((*migration.APT, "--no-download", "install", *updated),
+                                     [c.args for c in run.call_args_list])
+                    run.reset_mock()
+                    run.side_effect = respond
+                    migration.migrate(manifest)
+                calls = [call.args for call in run.call_args_list]
+                unit = "rpt-advanced-api.service"
+                stop = calls.index(("systemctl", "mask", "--runtime", "--now", *paused, unit))
+                install = calls.index((*migration.APT, "--no-download", "install", *updated))
+                resume = calls.index(("systemctl", "unmask", "--runtime", *paused, unit))
+                self.assertIn(("systemctl", "is-active", "--quiet", unit), calls[:stop])
+                self.assertLess(stop, install)
+                self.assertLess(install, resume)
+                self.assertFalse(marker.exists())
+                self.assertEqual((root / "pre-api.json").read_bytes(), previous)
+                verify.assert_called_once_with("radio.local", "expected")
 
     def test_partially_activated_api_stops_migration(self):
         import migrate_image as migration

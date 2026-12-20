@@ -319,14 +319,18 @@ def check_install_plan(packages, plan, *, clean=False):
     """Check APT's actual selections, including packages added through dependencies."""
     expected = {item["package"]: item["version"] for item in packages}
     minimum = pinned_packages(packages)
-    planned = set()
+    planned = {}
     for line in plan.splitlines():
+        require(not line.startswith(("Remv ", "Purg ")), "unexpected package removal")
         if not line.startswith("Inst "):
             continue
         # LC_ALL=C apt-get --simulate emits "Inst name[:arch] [old] (new ...)".
         match = re.match(r"Inst ([^ :]+)(?::\S+)? (?:\[[^]]+\] )?\(([^ )]+)", line)
         require(match, "unrecognized APT install line")
         name, version = match.groups()
+        target = line.split()[1]
+        require(target not in planned, f"duplicate APT selection: {target}")
+        planned[target] = version
         require(not asterisk_package(name), f"Standalone would install Asterisk package: {name}")
         require(name in expected or not project_runtime(name), f"unlisted project runtime: {name}")
         if name in expected:
@@ -336,10 +340,10 @@ def check_install_plan(packages, plan, *, clean=False):
             else:
                 require(subprocess.run(["dpkg", "--compare-versions", version, "ge", floor],
                                        check=False).returncode == 0, f"older selection for {name}")
-            planned.add(name)
     if clean:
-        missing = sorted(expected.keys() - planned)
+        missing = sorted(expected.keys() - {target.partition(":")[0] for target in planned})
         require(not missing, f"missing from clean Standalone transaction: {', '.join(missing)}")
+    return planned
 
 
 def verify_clean_install(manifest, pins, status=Path("/var/lib/dpkg/status")):
