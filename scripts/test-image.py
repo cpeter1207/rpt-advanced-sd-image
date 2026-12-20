@@ -526,6 +526,7 @@ class FirstBootApt(unittest.TestCase):
         pins = [f"{name}={version}" for name, version in inputs.MINIMUM.items()]
         with patch.object(migrate_image, "run") as run, patch.object(
                 inputs, "signed_candidates", return_value=pins) as check:
+            run.return_value.stdout = ""
             migrate_image.stage({"packages": []})
             check.assert_called_once()
             apt = [call.args for call in run.call_args_list]
@@ -537,6 +538,11 @@ class FirstBootApt(unittest.TestCase):
                 self.assertIn("--no-remove", command)
                 self.assertIn("--reinstall", command)
                 self.assertEqual(command[-len(pins):], tuple(pins))
+            run.reset_mock()
+            run.return_value.stdout = "Inst app-rpt-advanced (0.1.0~alpha36-1 project [arm64])"
+            with self.assertRaisesRegex(ValueError, "app-rpt-advanced"):
+                migrate_image.stage({"packages": []})
+            self.assertEqual(run.call_count, 2)
             run.reset_mock()
             check.side_effect = ValueError("held")
             with self.assertRaisesRegex(ValueError, "held"):
@@ -1286,7 +1292,7 @@ class ImageInputs(unittest.TestCase):
         for step in (
             "sudo test ! -e /etc/rpt_advanced/external-api",
             "sudo test -f \"$listener/rpt-advanced.tls.api-profile\"",
-            "verify-signed", "rpt-advanced-watchdog-renew.timer",
+            "verify-signed", "verify-plan", "rpt-advanced-watchdog-renew.timer",
             "/usr/libexec/rpt-advanced-watchdog/pki.py renew --force",
             '/proc/$pid/root/run/credentials/$1', 'rpt-advanced.aead.image-key-1',
             'test "$(invocation rpt-advanced)" = "$station"',
@@ -1341,6 +1347,67 @@ class ImageInputs(unittest.TestCase):
             {row["package"] for row in combined["packages"]},
             {"rpt-advanced", "rpt-advanced-cli", "librptadv-control-standalone-adapter1"},
         )
+
+    def test_upgrade_rejects_asterisk_and_checks_what_apt_selected(self):
+        packages = self.manifest()["packages"]
+        for name, version in (
+            ("rpt-advanced", "0.1.0~alpha37-1"),
+            ("rpt-advanced-defaults", "0.0.1-1"),
+            ("app-rpt-advanced", "0.1.0~alpha36-1"),
+            ("librptadv-control-asterisk-adapter1", "0.1.0~alpha36-1"),
+        ):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, name):
+                inputs.check_install_plan(packages, f"Inst {name}:arm64 [0] ({version} project [arm64])")
+        inputs.check_install_plan(packages, "Inst rpt-advanced-defaults [0.1] (1.0.1-1 project [all])")
+        inputs.check_install_plan(packages, "0 upgraded, 0 newly installed.")
+
+    def test_manual_standalone_manifest_rejects_asterisk_even_with_a_complete_station(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "packages.json"
+            for name in ("app-rpt-advanced", "librptadv-control-asterisk-adapter1"):
+                manifest = self.manifest()
+                manifest["packages"].append(dict(
+                    manifest["packages"][0], package=name, version="0.1.0~alpha35-1",
+                    url=f"https://example.invalid/{name}_arm64.deb",
+                ))
+                path.write_text(json.dumps(manifest))
+                with self.subTest(name=name), self.assertRaisesRegex(ValueError, name):
+                    validate_release_manifest(path)
+
+    def test_clean_install_checks_signed_pins_without_installed_project_packages(self):
+        manifest = self.manifest()
+        pins = [f"{p['package']}={p['version']}" for p in manifest["packages"]
+                if p["package"] in inputs.MINIMUM]
+        with tempfile.TemporaryDirectory() as directory:
+            status = Path(directory) / "status"
+            base = "Package: base-files\nStatus: install ok installed\nVersion: 13\n\n"
+            original = base + "Package: rpt-advanced\nStatus: install ok installed\nVersion: 1\n"
+            status.write_text(original)
+
+            def solve(command, **kwargs):
+                self.assertIn("--simulate", command)
+                self.assertIn("--no-remove", command)
+                self.assertIn("--no-install-recommends", command)
+                self.assertEqual(set(command[command.index("install") + 1:]), set(pins) | {"rpt-advanced-defaults"})
+                isolated = next(arg.split("=", 1)[1] for arg in command
+                                if arg.startswith("Dir::State::status="))
+                self.assertEqual(Path(isolated).read_text().strip(), base.strip())
+                return plan
+
+            with patch.object(inputs.subprocess, "check_output", side_effect=solve):
+                plan = "".join(f"Inst {p['package']} ({p['version']} project)\n" for p in manifest["packages"])
+                inputs.verify_clean_install(manifest, pins, status)
+                plan = ""
+                with self.assertRaisesRegex(ValueError, "missing"):
+                    inputs.verify_clean_install(manifest, pins, status)
+                for name in ("app-rpt-advanced", "librptadv-control-asterisk-adapter1"):
+                    plan = f"Inst {name}:arm64 (0.1.0~alpha36-1 project [arm64])\n"
+                    with self.subTest(name=name), self.assertRaisesRegex(ValueError, name):
+                        inputs.verify_clean_install(manifest, pins, status)
+                self.assertEqual(status.read_text(), original)
+                status.write_text(original + "\nPackage: app-rpt-advanced\nStatus: install ok installed\n")
+                with self.assertRaisesRegex(ValueError, "app-rpt-advanced"):
+                    inputs.verify_clean_install(manifest, pins, status)
 
     def test_release_dispatch_pins_the_requested_component(self):
         controller = "cpeter1207/rpt_advanced"

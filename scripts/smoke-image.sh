@@ -66,7 +66,9 @@ cat "$work/project-apt-versions" >>"$logs/smoke-apt.log"
 python3 -B "$repo/scripts/inputs.py" verify-apt "$manifest" "$work/project-apt-versions"
 sudo install -m 0644 "$repo/scripts/inputs.py" "$root/run/rpt-verify.py"
 in_vm python3 -I /run/rpt-verify.py verify-signed /usr/local/share/doc/rpt-advanced-image/packages.json
-in_vm apt-get --simulate --no-remove install "${archive_packages[@]}" >>"$logs/smoke-apt.log" 2>&1
+in_vm env LC_ALL=C apt-get --simulate --no-remove install "${archive_packages[@]}" 2>>"$logs/smoke-apt.log" |
+    tee "$work/upgrade-plan" >>"$logs/smoke-apt.log"
+python3 -B "$repo/scripts/inputs.py" verify-plan "$manifest" "$work/upgrade-plan"
 
 stage='install generic kernel into disposable guest'
 in_vm apt-get install -y --no-install-recommends linux-image-arm64 >"$logs/smoke-kernel.log" 2>&1

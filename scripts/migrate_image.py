@@ -338,7 +338,9 @@ def stage(manifest):
     """All candidates and downloads must be present before the first service stop."""
     run("apt-get", "-o", "APT::Update::Error-Mode=any", "update")
     pins = inputs.signed_candidates(manifest)
-    run(*APT, "--simulate", "install", *pins)
+    plan = run(*APT, "--simulate", "install", *pins, stdout=subprocess.PIPE, text=True,
+               env=dict(os.environ, LC_ALL="C")).stdout
+    inputs.check_install_plan(manifest["packages"], plan)
     run(*APT, "--download-only", "install", *pins)
     verify_cache(manifest["packages"])
     return pins

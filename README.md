@@ -185,6 +185,17 @@ bash scripts/smoke-image.sh .output/result/rpt-advanced-pi-arm64.img .output/smo
 
 Release package manifests contain a `packages` array of `package`, `version`, `architecture`, `url`, `sha256`, and `source`. Each source identifier indexes a `sources` object with the corresponding source archive's `url` and `sha256`. The installer validates every binary against the digest and its actual Debian control metadata. The console and watchdog packages come from public releases of `cpeter1207/rpt-advanced-web-console` and `cpeter1207/rpt-advanced-watchdog`.
 
+The Standalone image excludes the Asterisk application and its control
+adapter. Automatic resolution filters them out. A supplied image manifest
+containing either package fails validation. Before booting the disposable
+image, the smoke check also simulates a fresh install against the signed
+APT indexes. It removes manifest packages from a temporary copy of dpkg
+status, requests the exact station and service versions and resolves the
+remaining manifest packages under the normal upgrade policy. It rejects
+missing packages and Asterisk dependencies. The installed package database
+stays unchanged. The upgrade and migration simulations check the package
+versions APT selects and reject Asterisk dependencies before installation.
+
 The [management](https://github.com/cpeter1207/rpt-advanced-management-releases/releases) and [API](https://github.com/cpeter1207/rpt-advanced-api/releases) packages each require the corresponding source archive from the same tagged release. The image build verifies both downloads for each package against its release manifest.
 
 Start image builds manually from the Raspberry Pi SD image workflow in GitHub Actions. Select **Publish** to release the verified image and update the download page. Pull requests run the input and script checks.
