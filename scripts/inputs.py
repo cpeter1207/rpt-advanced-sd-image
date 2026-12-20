@@ -310,6 +310,11 @@ def signed_candidates(manifest):
     return [f"{item['package']}={item['version']}" for item in packages]
 
 
+def project_runtime(name):
+    # Old adapters can otherwise satisfy a dependency missing from a fresh image.
+    return name.startswith("librptadv") or name in EXTERNAL_PACKAGES
+
+
 def check_install_plan(packages, plan, *, clean=False):
     """Check APT's actual selections, including packages added through dependencies."""
     expected = {item["package"]: item["version"] for item in packages}
@@ -323,7 +328,7 @@ def check_install_plan(packages, plan, *, clean=False):
         require(match, "unrecognized APT install line")
         name, version = match.groups()
         require(not asterisk_package(name), f"Standalone would install Asterisk package: {name}")
-        require(name not in EXTERNAL_PACKAGES or name in expected, f"unselected gateway component: {name}")
+        require(name in expected or not project_runtime(name), f"unlisted project runtime: {name}")
         if name in expected:
             floor = expected[name]
             if name in minimum:
@@ -351,7 +356,7 @@ def verify_clean_install(manifest, pins, status=Path("/var/lib/dpkg/status")):
                 require(name and fields["Status"], "missing package name or status in dpkg database")
                 require(not asterisk_package(name) or fields["Status"].endswith((" config-files", " not-installed")),
                         f"Asterisk package installed on Standalone image: {name}")
-                if name not in project:
+                if name not in project and not project_runtime(name):
                     stream.write(paragraph + "\n\n")
         plan = subprocess.check_output(
             ["apt-get", "--simulate", "--no-remove", "--no-install-recommends",

@@ -1442,6 +1442,12 @@ class ImageInputs(unittest.TestCase):
         inputs.check_install_plan(packages, "Inst rpt-advanced-defaults [0.1] (1.0.1-1 project [all])")
         inputs.check_install_plan(packages, "0 upgraded, 0 newly installed.")
 
+    def test_unlisted_runtime_cannot_supply_a_standalone_dependency(self):
+        packages = self.manifest()["packages"]
+        for name in ("librptadv-example-adapter1", "librptadv-speech-adapter1"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, name):
+                inputs.check_install_plan(packages, f"Inst {name}:arm64 (1 project [arm64])")
+
     def test_manual_standalone_manifest_rejects_asterisk_even_with_a_complete_station(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "packages.json"
@@ -1462,7 +1468,11 @@ class ImageInputs(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             status = Path(directory) / "status"
             base = "Package: base-files\nStatus: install ok installed\nVersion: 13\n\n"
-            original = base + "Package: rpt-advanced\nStatus: install ok installed\nVersion: 1\n"
+            original = base + "".join(
+                f"Package: {name}\nStatus: install ok installed\nVersion: 1\n\n"
+                for name in ("rpt-advanced", "librptadv-example-adapter1",
+                             "librptadv-speech-adapter1", "rpt-advanced-phone-gateway")
+            )
             status.write_text(original)
 
             def solve(command, **kwargs):
@@ -1486,7 +1496,7 @@ class ImageInputs(unittest.TestCase):
                     with self.subTest(name=name), self.assertRaisesRegex(ValueError, name):
                         inputs.verify_clean_install(manifest, pins, status)
                 self.assertEqual(status.read_text(), original)
-                status.write_text(original + "\nPackage: app-rpt-advanced\nStatus: install ok installed\n")
+                status.write_text(original + "Package: app-rpt-advanced\nStatus: install ok installed\n")
                 with self.assertRaisesRegex(ValueError, "app-rpt-advanced"):
                     inputs.verify_clean_install(manifest, pins, status)
 
