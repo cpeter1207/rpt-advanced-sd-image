@@ -558,6 +558,7 @@ def migrate(manifest):
         "rpt-advanced-watchdog-renew.timer",
     ):
         run("systemctl", "is-active", "--quiet", unit)
+    inputs.verify_gateway_sockets(manifest["packages"])
     verify_activation(checkpoint["identity"]["host"], checkpoint["active_revision"])
 
 
