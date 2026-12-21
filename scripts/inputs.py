@@ -145,6 +145,22 @@ def pinned_packages(packages):
     return MINIMUM | {name: PROVIDERS[name][1] for name in sorted(selected)}
 
 
+def verify_gateway_sockets(packages):
+    """Check the selected listeners without taking a station connection slot."""
+    if GATEWAY_WORKERS.isdisjoint(pinned_packages(packages)):
+        return
+    # AllStarLink ships its outbound dial and registration sockets separately.
+    for name in sorted(GATEWAY_WORKERS | {"rpt-advanced-asl-dial", "rpt-advanced-asl-register"}):
+        unit = f"{name}.socket"
+        state = subprocess.check_output(
+            ["systemctl", "show", "--property=ActiveState,SubState", unit], text=True
+        )
+        require(set(state.splitlines()) == {"ActiveState=active", "SubState=listening"},
+                f"{unit} is not listening")
+        path = Path(f"/run/{name}.sock")
+        require(path.is_socket(), f"missing gateway socket: {path}")
+
+
 def check_cohort(versions, minimum):
     """Only install releases that agree on the sole HTTPS owner."""
     for name, floor in minimum.items():
@@ -414,7 +430,8 @@ def fetch_packages(manifest, directory):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "command", choices=["validate", "packages", "package-names", "verify-apt", "verify-plan", "verify-signed", "upstream", "value"]
+        "command", choices=["validate", "packages", "package-names", "verify-apt", "verify-plan",
+                            "verify-signed", "verify-gateway-sockets", "upstream", "value"]
     )
     parser.add_argument("input")
     parser.add_argument("output", nargs="?")
@@ -436,6 +453,9 @@ def main():
     elif args.command == "verify-signed":
         manifest = validate_release_manifest(Path(args.input))
         verify_clean_install(manifest, signed_candidates(manifest))
+    elif args.command == "verify-gateway-sockets":
+        manifest = validate_release_manifest(Path(args.input))
+        verify_gateway_sockets(manifest["packages"])
     else:
         selected = read_json(UPSTREAM)[args.input]
         if args.command == "upstream":

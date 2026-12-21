@@ -921,7 +921,18 @@ class FirstBootApt(unittest.TestCase):
                                      [c.args for c in run.call_args_list])
                     run.reset_mock()
                     run.side_effect = respond
-                    migration.migrate(manifest)
+                    with (
+                        patch.object(inputs.subprocess, "check_output",
+                                     return_value="SubState=listening\nActiveState=active\n") as show,
+                        patch.object(Path, "is_socket", return_value=True),
+                    ):
+                        migration.migrate(manifest)
+                    self.assertCountEqual(
+                        [call.args[0] for call in show.call_args_list],
+                        [["systemctl", "show", "--property=ActiveState,SubState", f"rpt-advanced-{name}.socket"]
+                         for name in ("asl-gateway", "asl-dial", "asl-register", "echolink-gateway",
+                                      "phone-gateway", "webrtc-gateway")],
+                    )
                 calls = [call.args for call in run.call_args_list]
                 unit = "rpt-advanced-api.service"
                 stop = calls.index(("systemctl", "mask", "--runtime", "--now", *paused, unit))
@@ -1478,6 +1489,8 @@ class ImageInputs(unittest.TestCase):
             "sudo test ! -e /etc/rpt_advanced/external-api",
             "sudo test -f \"$listener/rpt-advanced.tls.api-profile\"",
             "verify-signed", "verify-plan", "rpt-advanced-watchdog-renew.timer",
+            "python3 -I /opt/rpt-image-smoke/inputs.py verify-gateway-sockets "
+            "/usr/local/share/doc/rpt-advanced-image/packages.json",
             "/usr/libexec/rpt-advanced-watchdog/pki.py renew --force",
             '/proc/$pid/root/run/credentials/$1', 'rpt-advanced.aead.image-key-1',
             'test "$(invocation rpt-advanced)" = "$station"',
@@ -1518,6 +1531,38 @@ class ImageInputs(unittest.TestCase):
             self.assertIn(step, login)
         for step in ("/api/v1/management/", "rpt:operations", "create_backup", "X-CSRF-Token"):
             self.assertIn(step, login)
+
+    def test_gateway_sockets_skip_an_image_without_workers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "packages.json"
+            path.write_text(json.dumps(self.manifest()))
+            with (
+                patch("sys.argv", ["inputs.py", "verify-gateway-sockets", str(path)]),
+                patch.object(inputs.subprocess, "check_output") as show,
+                patch.object(Path, "is_socket") as socket,
+            ):
+                inputs.main()
+                show.assert_not_called()
+                socket.assert_not_called()
+
+    def test_gateway_sockets_require_listening_units_and_socket_files(self):
+        packages = [{"package": name} for name in inputs.GATEWAY_PACKAGES]
+        worker = "rpt-advanced-asl-register"
+        listening = "ActiveState=active\nSubState=listening\n"
+        for state, present in (
+            ("ActiveState=active\nSubState=running\n", True),
+            ("ActiveState=inactive\nSubState=dead\n", True),
+            (listening, False),
+        ):
+            with (
+                self.subTest(state=state, present=present),
+                patch.object(inputs.subprocess, "check_output",
+                             side_effect=lambda cmd, **kw: state if cmd[-1] == worker + ".socket" else listening),
+                patch.object(Path, "is_socket", autospec=True,
+                             side_effect=lambda path: present or path != Path(f"/run/{worker}.sock")),
+                self.assertRaisesRegex(ValueError, worker),
+            ):
+                inputs.verify_gateway_sockets(packages)
 
     def test_only_an_explicit_complete_gateway_dependency_set_enables_the_new_image(self):
         workers = ["rpt-advanced-" + name + "-gateway" for name in ("asl", "echolink", "phone", "webrtc")]

@@ -122,7 +122,7 @@ unset password_hash
 # Install only into the disposable copy. Both probes import the same frame reader.
 sudo install -d -m 0755 "$root/opt/rpt-image-smoke"
 sudo install -m 0644 "$repo/scripts/smoke-login.py" "$repo/scripts/smoke-api-recovery.py" \
-    "$repo/scripts/smoke_status.py" "$root/opt/rpt-image-smoke/"
+    "$repo/scripts/smoke_status.py" "$repo/scripts/inputs.py" "$root/opt/rpt-image-smoke/"
 printf '%s\n' 'rpt-smoke ALL=(ALL) NOPASSWD: ALL' | sudo tee "$root/etc/sudoers.d/99-rpt-image-smoke" >/dev/null
 sudo chmod 0440 "$root/etc/sudoers.d/99-rpt-image-smoke"
 printf '%s\n' rpt-image-smoke | sudo tee "$root/etc/hostname" >/dev/null
@@ -204,6 +204,7 @@ stage='verify controller, services, timers, and firewall'
         rpt-advanced-management-tick.timer rpt-advanced-watchdog-renew.timer; do
         systemctl is-active --quiet "$unit"
     done
+    python3 -I /opt/rpt-image-smoke/inputs.py verify-gateway-sockets /usr/local/share/doc/rpt-advanced-image/packages.json
     sudo test -S /run/rpt-advanced-accounts/management.sock
     sudo mountpoint --quiet /mnt/rpt-advanced-backups
     sudo nft list chain inet rpt_advanced_image input
