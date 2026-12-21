@@ -33,6 +33,14 @@ CONTROLLER_DEBS = (
     "librptadv-control-standalone-adapter1", "librptadv-resolver-adapter1",
     "librptadv-jitter-adapter1",
 )
+ASL_WORKER = "rpt-advanced-asl-gateway"
+ASL_PUBLISHER = "cpeter1207/rpt-advanced-asl-gateway"
+PCM_RUNTIME = "librptadv-gateway-pcm1"
+GATEWAY_FLOORS = {
+    ASL_WORKER: "0.1.0~alpha5-1",
+    "rpt-advanced-webrtc-gateway": "0.1.0~alpha4-1",
+    PCM_RUNTIME: "0.1.0~alpha4-1",
+}
 MANAGEMENT_PUBLISHER = "cpeter1207/rpt-advanced-management-releases"
 MANAGEMENT_PREFIX = f"https://github.com/{MANAGEMENT_PUBLISHER}/releases/download/"
 PROVISION = ROOT / "overlay/usr/local/libexec/rpt-advanced-image/provision.py"
@@ -525,8 +533,29 @@ class FirstBootApt(unittest.TestCase):
                 self.assertFalse(expected["external_api"])
                 migration.verify_original(expected)
                 self.assertEqual((root / "pre-api.json").read_text(), "retained")
+                self.assertEqual(expected["provider_versions"], [])
                 with self.assertRaisesRegex(ValueError, "changed"):
                     migration.verify_original({k: v for k, v in expected.items() if k != "provider_versions"})
+                # Older optional providers belong to the original card. Record
+                # them exactly without applying the new image's gateway floors.
+                pins = versions.return_value
+                for original, replacements in (
+                    ("0.1.0~alpha3-1", dict.fromkeys(GATEWAY_FLOORS, "0.1.0~alpha4-1")),
+                    ("0.1.0~alpha4-1", dict.fromkeys((ASL_WORKER, PCM_RUNTIME), "0.1.0~alpha5-1")),
+                ):
+                    old = [f"{name}={original}" for name in GATEWAY_FLOORS]
+                    versions.return_value = pins + old
+                    saved = {**migration.snapshot(), "active_revision": "original"}
+                    self.assertEqual(saved["provider_versions"], old)
+                    migration.verify_original(saved)
+                    for name, version in replacements.items():
+                        versions.return_value = pins + [
+                            f"{name}={version}" if pin.startswith(name + "=") else pin for pin in old
+                        ]
+                        with self.subTest(provider=name, original=original):
+                            with self.assertRaisesRegex(ValueError, "changed"):
+                                migration.verify_original(saved)
+                versions.return_value = pins
                 versions.return_value.append("rpt-advanced-phone-gateway=0.1.0~alpha2-1")
                 with self.assertRaisesRegex(ValueError, "changed"):
                     migration.verify_original(expected)
@@ -1683,6 +1712,7 @@ class ImageInputs(unittest.TestCase):
             packages, cohort = release.resolve(publishers, requested)
             self.assertEqual(external.call_count, 2)
             self.assertFalse(release.EXTERNAL_REPOS.intersection(cohort))
+            self.assertTrue(set(inputs.PROVIDERS).isdisjoint(inputs.pinned_packages(packages["packages"])))
             self.assertEqual(cohort[controller]["tag"], "v0.1.0")
             self.assertEqual(cohort[console]["tag"], "v0.2.0")
             self.assertEqual(cohort[defaults]["tag"], "v1.0.0")
@@ -1707,12 +1737,33 @@ class ImageInputs(unittest.TestCase):
             pins.update(dict.fromkeys(release.EXTERNAL_REPOS, "v1.0.0"))
             with self.assertRaisesRegex(ValueError, "incomplete provider selection"):
                 release.resolve(publishers, requested)
+            # One ASL release supplies the supervised worker and its shared PCM library.
+            pins[ASL_PUBLISHER] = "v0.1.0-alpha5"
+            pins["cpeter1207/rpt-advanced-webrtc-gateway"] = "v0.1.0-alpha4"
+            published = {**GATEWAY_FLOORS, PCM_RUNTIME: "0.1.0~alpha5-1"}
             for name in sorted(inputs.EXTERNAL_PACKAGES):
+                version = published.get(name, inputs.PROVIDERS[name][1])
+                tag = pins[inputs.EXTERNAL_PUBLISHERS[name]]
                 manifest["packages"].append({
-                    "package": name, "version": inputs.PROVIDERS[name][1],
+                    "package": name, "version": version,
                     "architecture": "all" if name == inputs.CATALOG else "arm64", "sha256": "b" * 64,
-                    "url": inputs.PUBLIC_RELEASES[name] + "v1.0.0/" + name + ".deb",
+                    "url": inputs.PUBLIC_RELEASES[name] + tag + "/" + name + ".deb",
                 })
+            external.side_effect = lambda name, binary: inputs.OWNERS[name] if name == "rpt-advanced" else set()
+            gateways, selected = release.resolve(publishers, requested)
+            external.side_effect = lambda name, binary: inputs.OWNERS[name]
+            self.assertEqual(selected[ASL_PUBLISHER]["tag"], "v0.1.0-alpha5")
+            rows = {row["package"]: row for row in gateways["packages"]}
+            self.assertTrue({inputs.CATALOG, "librptadvmedia1"}.isdisjoint(rows))
+            self.assertEqual({name: rows[name]["version"] for name in published}, published)
+            self.assertEqual(rows[ASL_WORKER]["source"], rows[PCM_RUNTIME]["source"])
+            source = gateways["sources"][rows[ASL_WORKER]["source"]]
+            self.assertEqual(source["url"], inputs.PUBLIC_RELEASES[ASL_WORKER] + "v0.1.0-alpha5/source.tar.gz")
+            # A compatible installed PCM runtime may predate the worker's release.
+            minimum = inputs.pinned_packages(gateways["packages"])
+            installed = {name: row["version"] for name, row in rows.items()}
+            inputs.check_cohort(installed | GATEWAY_FLOORS, minimum)
+
             combined, cohort = release.resolve(publishers, requested)
             self.assertEqual(set(cohort), set(publishers))
             with tempfile.TemporaryDirectory() as tmp:
@@ -1721,7 +1772,21 @@ class ImageInputs(unittest.TestCase):
                 validate_release_manifest(path)
                 self.assertEqual(set(inputs.pinned_packages(combined["packages"])) - set(inputs.MINIMUM),
                                  set(inputs.PROVIDERS))
+                # Roll both packages and their matching source back to the last unsupervised release.
+                original = {row["package"]: row for row in manifest["packages"]}
+                with (
+                    self.subTest(name=ASL_WORKER, key="version", value="0.1.0~alpha4-1"),
+                    patch.dict(pins, {ASL_PUBLISHER: "v0.1.0-alpha4"}),
+                    patch.dict(original[ASL_WORKER], version="0.1.0~alpha4-1"),
+                    patch.dict(original[PCM_RUNTIME], version="0.1.0~alpha4-1"),
+                ):
+                    previous, _ = release.resolve(publishers, requested)
+                    path.write_text(json.dumps(previous))
+                    with self.assertRaisesRegex(ValueError, f"{ASL_WORKER} is below the image minimum"):
+                        validate_release_manifest(path)
+                # Independently reject changes to individual manifest entries.
                 for name, key, value in (
+                    *((name, "version", "0.1.0~alpha3-1") for name in GATEWAY_FLOORS),
                     ("rpt-advanced-webrtc-gateway", "version", "0.1.0~alpha2-1"),
                     ("librptadv-sip-adapter2", "version", "0.1.0~alpha1-1"),
                     (inputs.CATALOG, "version", "2.0.0-1"),
@@ -1729,7 +1794,7 @@ class ImageInputs(unittest.TestCase):
                     ("rpt-advanced-phone-gateway", "source", "sofia"),
                 ):
                     row = next(item for item in combined["packages"] if item["package"] == name)
-                    with self.subTest(name=name, key=key), patch.dict(row, {key: value}):
+                    with self.subTest(name=name, key=key, value=value), patch.dict(row, {key: value}):
                         path.write_text(json.dumps(combined))
                         with self.assertRaisesRegex(ValueError, name):
                             validate_release_manifest(path)
