@@ -19,11 +19,11 @@ API = "rpt-advanced-api"
 API_PACKAGES = (API, "librptadvstatus1", "librptadvcontrollerapi1")
 # Optional on the original rollback card, pinned together on the new image.
 GATEWAY_PACKAGES = {
-    "rpt-advanced-asl-gateway": ("rpt-advanced-asl-gateway", "0.1.0~alpha3-1"),
+    "rpt-advanced-asl-gateway": ("rpt-advanced-asl-gateway", "0.1.0~alpha5-1"),
     "rpt-advanced-echolink-gateway": ("rpt-advanced-echolink-gateway", "0.1.0~alpha2-1"),
     "rpt-advanced-phone-gateway": ("rpt-advanced-phone-gateway", "0.1.0~alpha2-1"),
-    "rpt-advanced-webrtc-gateway": ("rpt-advanced-webrtc-gateway", "0.1.0~alpha3-1"),
-    "librptadv-gateway-pcm1": ("rpt-advanced-asl-gateway", "0.1.0~alpha3-1"),
+    "rpt-advanced-webrtc-gateway": ("rpt-advanced-webrtc-gateway", "0.1.0~alpha4-1"),
+    "librptadv-gateway-pcm1": ("rpt-advanced-asl-gateway", "0.1.0~alpha4-1"),
     "librptadv-sip-adapter2": ("rptadv-sip-adapter", "0.1.0~alpha3-1"),
     "libsofia-sip-ua0": ("rpt_advanced", "1.13.19-0"),
 }
