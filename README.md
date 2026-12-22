@@ -147,6 +147,14 @@ APT run. Resolve any outstanding edits or conflicting automatic upgrades first.
    ledger and backup key. A busy worker, pending restore or changed
    checkpoint stops the migration. It checks the active
    revision and both management authentication boundaries after startup.
+   If the release includes media preparation, the script checks both workers
+   before stopping services. A pending start, a running process, a failed
+   service or an existing mask blocks the migration. Leave operator masks
+   in place. The script keeps both workers masked on the clone during package
+   installation and checks their state again before releasing its own masks.
+   Starting the station brings up both workers. Each main process must signal
+   readiness to systemd before migration can pass. If migration fails, use the
+   rollback procedure below before attempting another upgrade.
 4. Sign in again as the owner, open **System Management** and confirm the
    expected station configuration. Keep the original offline until you accept
    the migrated system and verify a new backup.
@@ -204,6 +212,12 @@ The alpha36 image keeps its original package selection. A controller that
 requires all four gateway services selects the AllStarLink, EchoLink, Phone
 and WebRTC releases together with gateway PCM, SIP and Sofia. Product's
 own dependencies select the media library and en-US catalog independently.
+A mandatory versioned Standalone dependency on `rpt-advanced-media`
+selects both preparation services, the same-release crosspoint and the
+independently published `librptadvmedia1` facade. The image verifies the
+worker dependencies against the signed package set and APT install plan.
+After startup, smoke and migration checks require both media and speech
+units to report ready. The controller owns their activation.
 Partial gateway dependencies and release events for inactive
 components fail before image construction. If the controller no longer
 bundles Sofia, `inputs/sofia.json` identifies the runtime and matching

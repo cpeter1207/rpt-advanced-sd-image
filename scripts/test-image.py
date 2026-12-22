@@ -12,6 +12,7 @@ import tempfile
 import unittest
 from contextlib import nullcontext
 from email import message_from_string
+from functools import partial
 from io import BytesIO
 from itertools import cycle
 from pathlib import Path
@@ -737,12 +738,32 @@ class FirstBootApt(unittest.TestCase):
             run.return_value.stdout = json.dumps({"status": settled})
             self.assertEqual(migration.active_revision(), revision)
 
+    def test_media_idle_rejects_queued_starts_and_unclean_inactive_units(self):
+        import migrate_image as migration
+
+        worker = inputs.MEDIA_UNITS[0]
+        for load in ("not-found", "masked", "loaded"):
+            idle = dict(LoadState=load, ActiveState="inactive", MainPID="0", ControlPID="0", Result="success", Job="")
+            for change in ({"Job": "37"}, {"MainPID": "18"}, {"ControlPID": "19"}, {"Result": "signal"},
+                           {"Job": None}, {"MainPID": None}, {"ControlPID": None}, {"Result": None}):
+                def show(*args, **kwargs):
+                    fields = next(arg.split("=", 1)[1] for arg in args if arg.startswith("--property="))
+                    state = {**idle, **change}
+                    output = "".join(f"{k}={state[k]}\n" for k in fields.split(",") if state.get(k) is not None)
+                    return SimpleNamespace(stdout=output)
+
+                with self.subTest(load=load, change=change), patch.object(migration, "run", side_effect=show):
+                    with self.assertRaisesRegex(ValueError, worker):
+                        migration.require_media_idle([worker], load)
+
     def test_clone_activation_uses_the_existing_ca_and_disables_the_old_timer(self):
         import migrate_image as migration
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             keys = root / "keys"
+            runtime = root / "runtime"
+            runtime.mkdir()
             keys.mkdir()
             store = provision.STORE_PREFIX + "old"
             provision.write(keys / store, os.urandom(32))
@@ -762,7 +783,7 @@ class FirstBootApt(unittest.TestCase):
             pins = [f"{name}={version}" for name, version in inputs.MINIMUM.items()]
             baseline = {"packages": [{"package": name, "version": version} for name, version in inputs.MINIMUM.items()]}
             with (
-                patch.multiple(migration, CHECKPOINT=root / "previous", NGINX=root / "nginx",
+                patch.multiple(migration, MEDIA_RUNTIME=runtime, CHECKPOINT=root / "previous", NGINX=root / "nginx",
                                WATCHDOG=root / "watchdog", HTTP=root / "http", INSTALLED=root / "provision.py"),
                 patch.multiple(migration.image, CONFIG=root, SERVICE=root / "service",
                                MANAGEMENT=root, SYSTEMD=root / "units", CREDENTIALS=keys),
@@ -821,6 +842,8 @@ class FirstBootApt(unittest.TestCase):
                              "rpt-advanced-management.service", "rpt-advanced-management-job.socket"):
                     self.assertIn(unit, started)
                     self.assertIn(("systemctl", "is-active", "--quiet", unit), calls)
+                pair = ("rpt-advanced-media.service", "rpt-advanced-speech.service")
+                self.assertFalse(any(worker in cmd for cmd in calls for worker in pair))
 
                 # Exercise the same deployment transaction with management already enrolled.
                 run.reset_mock()
@@ -885,7 +908,10 @@ class FirstBootApt(unittest.TestCase):
                 previous = (root / "pre-api.json").read_bytes()
                 checkpoint.update(external_api=False, api_required=True, versions=pins.copy(), provider_versions=[])
                 provision.put_json(root / "pre-gateways.json", {**checkpoint, "active_revision": "expected"})
-                target = {**inputs.MINIMUM, **{name: floor for name, (_, floor) in inputs.GATEWAY_PACKAGES.items()}}
+                target = {**inputs.MINIMUM,
+                          **dict.fromkeys((inputs.MEDIA, inputs.CROSSPOINT, inputs.FACADE), "1.0.0-1"),
+                          inputs.RING: "3.0.0-1",
+                          **{name: floor for name, (_, floor) in inputs.GATEWAY_PACKAGES.items()}}
                 target.update(dict.fromkeys(inputs.STATION_PACKAGES, "0.1.0~alpha37-1"))
                 manifest = {"packages": [{"package": name, "version": version} for name, version in target.items()]}
                 updated = [f"{name}={version}" for name, version in target.items()]
@@ -908,8 +934,54 @@ class FirstBootApt(unittest.TestCase):
                     run.assert_not_called()
                     run.return_value.stdout = "inactive\n"
 
+                    handoff = (*migration.APT, "--no-download", "install", *updated)
+                    retained = (root / "pre-gateways.json").read_bytes()
+                    query = ("systemctl", "show", "--all",
+                             "--property=LoadState,ActiveState,MainPID,ControlPID,Result,Job")
+                    masked = set()
+                    owned = {}
+
+                    def services(*args, fault=None, **kwargs):
+                        # PID 1 observes runtime links only at daemon-reload.
+                        runtime = migration.MEDIA_RUNTIME
+                        if args == ("systemctl", "daemon-reload"):
+                            masked.clear()
+                            masked.update(name for name in pair if (runtime / name).is_symlink())
+                        if args == handoff or args == ("nginx", "-t"):
+                            self.assertEqual(masked, set(pair))
+                            for name in pair:
+                                self.assertEqual((runtime / name).readlink(), Path("/dev/null"))
+                            if args == handoff and fault and fault[0] == "replaced":
+                                link = runtime / fault[1]
+                                replacement = runtime / "operator"
+                                replacement.symlink_to("/dev/null")
+                                replacement.replace(link)
+                                owned[link] = link.lstat().st_ino
+                        if args[:2] in (("systemctl", "unmask"), ("systemctl", "start")):
+                            self.assertFalse(masked)
+                            self.assertFalse(any((runtime / name).is_symlink() for name in pair))
+                        if args[:4] == query:
+                            name = args[-1]
+                            installed = handoff in [item.args for item in run.call_args_list]
+                            load = "masked" if name in masked else "loaded" if installed else "not-found"
+                            active = "inactive"
+                            if fault == ("prior", name):
+                                load = "masked"
+                            if fault == ("ambiguous", name):
+                                load = "error"
+                            if fault == ("early", name) and installed:
+                                active = "active"
+                            if fault == ("missing", name) and installed and not masked:
+                                load = "not-found"
+                            state = (f"LoadState={load}\nActiveState={active}\n"
+                                     "MainPID=0\nControlPID=0\nResult=success\nJob=\n")
+                            if load == "not-found" and not installed and name == pair[1]:
+                                raise subprocess.CalledProcessError(4, args, output=state)
+                            return SimpleNamespace(stdout=state)
+                        return respond(*args, **kwargs)
+
                     def changed_plan(*args, **kwargs):
-                        result = respond(*args, **kwargs)
+                        result = services(*args, **kwargs)
                         if "--simulate" in args and "--no-download" in args:
                             result.stdout += "Inst libexample1 (1.0 Debian)\n"
                         return result
@@ -919,11 +991,59 @@ class FirstBootApt(unittest.TestCase):
                         migration.migrate(manifest)
                     self.assertNotIn((*migration.APT, "--no-download", "install", *updated),
                                      [c.args for c in run.call_args_list])
+
+                    # The original need not have either worker. Never claim an
+                    # existing mask or activate a partially migrated station.
+                    def check_blocked(reason, worker):
+                        with self.subTest(reason=reason, worker=worker), tempfile.TemporaryDirectory() as scratch:
+                            runtime = Path(scratch)
+                            masked.clear()
+                            owned.clear()
+                            if reason in ("prior", "stale"):
+                                link = runtime / worker
+                                link.symlink_to("/dev/null")
+                                owned[link] = link.lstat().st_ino
+                            run.reset_mock()
+                            verify.reset_mock()
+                            run.side_effect = partial(services, fault=(reason, worker))
+                            with (
+                                patch.object(migration, "MEDIA_RUNTIME", runtime),
+                                patch.object(inputs, "verify_gateway_sockets"),
+                                patch.object(inputs, "verify_media_units"),
+                                self.assertRaisesRegex(ValueError, worker),
+                            ):
+                                migration.migrate(manifest)
+                            calls = [item.args for item in run.call_args_list]
+                            if reason in ("prior", "stale", "ambiguous"):
+                                self.assertNotIn(handoff, calls)
+                                self.assertFalse(any(cmd[:2] == ("systemctl", "stop") for cmd in calls))
+                            else:
+                                self.assertIn(handoff, calls)
+                            self.assertFalse(any(cmd[0] == "systemctl" and cmd[1] in ("unmask", "start")
+                                                 for cmd in calls))
+                            if reason in ("early", "replaced"):
+                                for name in pair:
+                                    self.assertEqual((runtime / name).readlink(), Path("/dev/null"))
+                            for link, inode in owned.items():
+                                self.assertEqual(link.lstat().st_ino, inode)
+                            verify.assert_not_called()
+                            self.assertEqual((root / "pre-gateways.json").read_bytes(), retained)
+                            self.assertEqual((root / "pre-api.json").read_bytes(), previous)
+
+                    for reason, worker in (("prior", pair[1]), ("stale", pair[0]), ("ambiguous", pair[0]),
+                                           ("early", pair[0]), ("early", pair[1]),
+                                           ("replaced", pair[1]), ("missing", pair[0])):
+                        check_blocked(reason, worker)
+
+                    masked.clear()
+                    verify.reset_mock()
                     run.reset_mock()
-                    run.side_effect = respond
+                    run.side_effect = services
                     with (
                         patch.object(inputs.subprocess, "check_output",
-                                     return_value="SubState=listening\nActiveState=active\n") as show,
+                                     side_effect=lambda cmd, **kw: "ActiveState=active\nSubState=" +
+                                     ("running\nType=notify\nNotifyAccess=main"
+                                      if cmd[-1].endswith(".service") else "listening")) as show,
                         patch.object(Path, "is_socket", return_value=True),
                     ):
                         migration.migrate(manifest)
@@ -931,7 +1051,10 @@ class FirstBootApt(unittest.TestCase):
                         [call.args[0] for call in show.call_args_list],
                         [["systemctl", "show", "--property=ActiveState,SubState", f"rpt-advanced-{name}.socket"]
                          for name in ("asl-gateway", "asl-dial", "asl-register", "echolink-gateway",
-                                      "phone-gateway", "webrtc-gateway")],
+                                      "phone-gateway", "webrtc-gateway")] +
+                        [["systemctl", "show", "--property=ActiveState,SubState,Type,NotifyAccess",
+                          f"rpt-advanced-{name}.service"]
+                         for name in ("media", "speech")],
                     )
                 calls = [call.args for call in run.call_args_list]
                 unit = "rpt-advanced-api.service"
@@ -941,6 +1064,19 @@ class FirstBootApt(unittest.TestCase):
                 self.assertIn(("systemctl", "is-active", "--quiet", unit), calls[:stop])
                 self.assertLess(stop, install)
                 self.assertLess(install, resume)
+                download = calls.index((*migration.APT, "--download-only", "install", *updated))
+                reload = ("systemctl", "daemon-reload")
+                inhibit = calls.index(reload, download, install)
+                release = calls.index(reload, calls.index(("nginx", "-t")), resume)
+                for worker in pair:
+                    with self.subTest(worker=worker):
+                        self.assertNotIn(("systemctl", "is-active", "--quiet", worker), calls[:install])
+                        for window in (calls[download:stop], calls[inhibit:install],
+                                       calls[install:release], calls[release:resume]):
+                            self.assertIn((*query, worker), window)
+                        self.assertFalse(any(cmd[0] == "systemctl" and cmd[1] in ("enable", "start", "unmask")
+                                             and worker in cmd for cmd in calls))
+                self.assertEqual((root / "pre-gateways.json").read_bytes(), retained)
                 self.assertFalse(marker.exists())
                 self.assertEqual((root / "pre-api.json").read_bytes(), previous)
                 verify.assert_called_once_with("radio.local", "expected")
@@ -1532,6 +1668,76 @@ class ImageInputs(unittest.TestCase):
         for step in ("/api/v1/management/", "rpt:operations", "create_backup", "X-CSRF-Token"):
             self.assertIn(step, login)
 
+    def test_only_a_mandatory_standalone_dependency_selects_the_worker(self):
+        worker = "rpt-advanced-media"
+        with patch.object(inputs.subprocess, "check_output") as query:
+            query.return_value = "librptadvmedia1 (>= 1.0.0-1)"
+            self.assertFalse(inputs.required_providers("rpt-advanced", "controller.deb"))
+            query.return_value = worker + " (>= 1.0.0-1)"
+            self.assertEqual(inputs.required_providers("rpt-advanced", "controller.deb"), {worker})
+            with self.assertRaisesRegex(ValueError, "provider selection"):
+                inputs.check_providers("rpt-advanced", "controller.deb", inputs.MINIMUM)
+            for dep in (worker, worker + " | other", worker + " (>= 1) | " + worker,
+                        worker + " (= 1)", worker + " (>= 1), " + worker + " (>= 2)"):
+                query.return_value = dep
+                with self.subTest(dep=dep), self.assertRaisesRegex(ValueError, "mandatory"):
+                    inputs.required_providers("rpt-advanced", "controller.deb")
+
+    def test_worker_requires_real_dependencies_even_without_a_direct_product_facade(self):
+        dependencies = {
+            "librptadvmedia1 (>= 1.0.0-1)", "librate-adjusting-pcm-ring3 (>= 3.0.0~alpha6)",
+            "librptadv-file-adapter2", "librptadv-speech-adapter2", "libopus0", "ffmpeg", "libsystemd0",
+        }
+        minimum = inputs.MINIMUM | {inputs.MEDIA: "1.0.0-1", inputs.FACADE: "1.0.0-1"}
+        with patch.object(inputs.subprocess, "check_output") as query:
+            query.return_value = "libc6"
+            inputs.check_providers("librptadv-product3", "product.deb", minimum)
+            with self.assertRaisesRegex(ValueError, "provider selection"):
+                inputs.check_providers("librptadv-product3", "product.deb", {inputs.FACADE: "1.0.0-1"})
+            query.return_value = ", ".join(dependencies)
+            inputs.check_providers(inputs.MEDIA, "worker.deb", minimum)
+            for missing in dependencies:
+                query.return_value = ", ".join(dependencies - {missing})
+                with self.subTest(missing=missing), self.assertRaisesRegex(ValueError, "media"):
+                    inputs.check_providers(inputs.MEDIA, "worker.deb", minimum)
+            query.return_value = ", ".join(dependencies).replace("ffmpeg", "ffmpeg | other")
+            with self.assertRaisesRegex(ValueError, "mandatory"):
+                inputs.check_providers(inputs.MEDIA, "worker.deb", minimum)
+
+    def test_media_running_does_not_establish_readiness_without_main_notification(self):
+        packages = [{"package": name, "version": "1.0.0-1"} for name in
+                    (inputs.MEDIA, inputs.CROSSPOINT, inputs.FACADE, inputs.RING)]
+        for worker in inputs.MEDIA_UNITS:
+            for service_type, access in (("simple", "main"), ("notify", "all"), ("notify", "none")):
+                def show(cmd, **kwargs):
+                    values = dict(ActiveState="active", SubState="running", Type="notify", NotifyAccess="main")
+                    if cmd[-1] == worker:
+                        values.update(Type=service_type, NotifyAccess=access)
+                    fields = cmd[-2].split("=", 1)[1].split(",")
+                    return "".join(f"{k}={values[k]}\n" for k in fields)
+
+                with (self.subTest(unit=worker, kind=service_type, access=access),
+                      patch.object(inputs.subprocess, "check_output", side_effect=show),
+                      self.assertRaisesRegex(ValueError, worker)):
+                    inputs.verify_media_units(packages)
+
+    def test_media_verification_requires_both_notify_units_without_opening_private_sockets(self):
+        units = ["rpt-advanced-media.service", "rpt-advanced-speech.service"]
+        packages = [{"package": name, "version": "1.0.0-1"} for name in
+                    (inputs.MEDIA, inputs.CROSSPOINT, inputs.FACADE, inputs.RING)]
+        running = "SubState=running\nActiveState=active\nType=notify\nNotifyAccess=main\n"
+        with patch.object(inputs.subprocess, "check_output", return_value=running) as show:
+            inputs.verify_media_units(packages)
+            self.assertEqual([call.args[0] for call in show.call_args_list],
+                             [["systemctl", "show", "--property=ActiveState,SubState,Type,NotifyAccess", unit]
+                              for unit in units])
+            for unit in units:
+                show.side_effect = lambda cmd, **kw: (
+                    "ActiveState=activating\nSubState=start\n" if cmd[-1] == unit else running
+                )
+                with self.subTest(unit=unit), self.assertRaisesRegex(ValueError, unit):
+                    inputs.verify_media_units(packages)
+
     def test_gateway_sockets_skip_an_image_without_workers(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "packages.json"
@@ -1571,7 +1777,8 @@ class ImageInputs(unittest.TestCase):
             query.return_value = "libsofia-sip-ua0, librptadv-product3 (= 0.1.0~alpha36-1)"
             self.assertFalse(inputs.required_providers("rpt-advanced", "controller.deb"))
             query.return_value = deps
-            self.assertEqual(inputs.required_providers("rpt-advanced", "controller.deb"), inputs.OWNERS["rpt-advanced"])
+            self.assertEqual(inputs.required_providers("rpt-advanced", "controller.deb"),
+                             inputs.OWNERS["rpt-advanced"] - {inputs.MEDIA})
             for partial in (workers[0], deps + " | alternative"):
                 query.return_value = partial
                 with self.assertRaisesRegex(ValueError, "incomplete"):
@@ -1596,6 +1803,8 @@ class ImageInputs(unittest.TestCase):
             "rpt-advanced-webrtc-gateway": ["rpt-advanced-webrtc-gateway"],
             "rptadv-sip-adapter": ["librptadv-sip-adapter2"],
             "rpt-advanced-lang-en-us": ["rpt-advanced-lang-en-us"],
+            "rpt-advanced-media": ["rpt-advanced-media", "librptadv-audio-crosspoint1"],
+            "librptadvmedia": ["librptadvmedia1"],
         }
         partials = []
         for name, packages in publishers.items():
@@ -1788,18 +1997,22 @@ class ImageInputs(unittest.TestCase):
             published = {**GATEWAY_FLOORS, PCM_RUNTIME: "0.1.0~alpha5-1"}
             for name in sorted(inputs.EXTERNAL_PACKAGES):
                 version = published.get(name, inputs.PROVIDERS[name][1])
+                if name in (inputs.MEDIA, inputs.CROSSPOINT, inputs.FACADE):
+                    version = "1.0.0-1"
                 tag = pins[inputs.EXTERNAL_PUBLISHERS[name]]
                 manifest["packages"].append({
                     "package": name, "version": version,
                     "architecture": "all" if name == inputs.CATALOG else "arm64", "sha256": "b" * 64,
                     "url": inputs.PUBLIC_RELEASES[name] + tag + "/" + name + ".deb",
                 })
-            external.side_effect = lambda name, binary: inputs.OWNERS[name] if name == "rpt-advanced" else set()
+            external.side_effect = lambda name, binary: (
+                inputs.OWNERS[name] - {inputs.MEDIA} if name == "rpt-advanced" else set()
+            )
             gateways, selected = release.resolve(publishers, requested)
             external.side_effect = lambda name, binary: inputs.OWNERS[name]
             self.assertEqual(selected[ASL_PUBLISHER]["tag"], "v0.1.0-alpha5")
             rows = {row["package"]: row for row in gateways["packages"]}
-            self.assertTrue({inputs.CATALOG, "librptadvmedia1"}.isdisjoint(rows))
+            self.assertTrue({inputs.CATALOG, inputs.FACADE, inputs.MEDIA, inputs.CROSSPOINT}.isdisjoint(rows))
             self.assertEqual({name: rows[name]["version"] for name in published}, published)
             self.assertEqual(rows[ASL_WORKER]["source"], rows[PCM_RUNTIME]["source"])
             source = gateways["sources"][rows[ASL_WORKER]["source"]]
@@ -1808,6 +2021,19 @@ class ImageInputs(unittest.TestCase):
             minimum = inputs.pinned_packages(gateways["packages"])
             installed = {name: row["version"] for name, row in rows.items()}
             inputs.check_cohort(installed | GATEWAY_FLOORS, minimum)
+            # The worker brings its crosspoint and separate facade even if Product
+            # no longer imports that facade directly. The ring already has a publisher.
+            ring = "cpeter1207/rate_adjusting_pcm_ring"
+            pins[ring] = "v3.0.0"
+            publishers.append(ring)
+            manifest["packages"].append({
+                "package": inputs.RING, "version": "3.0.0-1", "architecture": "arm64", "sha256": "b" * 64,
+                "url": f"https://github.com/{ring}/releases/download/{pins[ring]}/ring.deb",
+            })
+            for row in manifest["packages"]:
+                if row["package"] in inputs.STATION_PACKAGES:
+                    row["version"] = "1.0.0-1"
+            external.side_effect = lambda name, binary: inputs.OWNERS[name] - {inputs.FACADE}
 
             combined, cohort = release.resolve(publishers, requested)
             self.assertEqual(set(cohort), set(publishers))
@@ -1816,7 +2042,23 @@ class ImageInputs(unittest.TestCase):
                 path.write_text(json.dumps(combined))
                 validate_release_manifest(path)
                 self.assertEqual(set(inputs.pinned_packages(combined["packages"])) - set(inputs.MINIMUM),
-                                 set(inputs.PROVIDERS))
+                                 set(inputs.PROVIDERS) | {inputs.RING})
+                resolved = {item["package"]: item for item in combined["packages"]}
+                self.assertEqual(resolved[inputs.MEDIA]["source"], resolved[inputs.CROSSPOINT]["source"])
+                self.assertNotEqual(resolved[inputs.MEDIA]["source"], resolved[inputs.FACADE]["source"])
+                # A packaging revision of alpha2 still lacks the FD entry point.
+                versions = {name: item["version"] for name, item in resolved.items()}
+                minimum = inputs.pinned_packages(combined["packages"])
+                inputs.check_cohort(versions | {inputs.FACADE: "0.1.0~alpha3-1"}, minimum)
+                with self.assertRaisesRegex(ValueError, inputs.FACADE):
+                    inputs.check_cohort(versions | {inputs.FACADE: "0.1.0~alpha2-2"}, minimum)
+                for missing in (inputs.MEDIA, inputs.CROSSPOINT, inputs.FACADE, inputs.RING):
+                    incomplete = [item for item in combined["packages"] if item["package"] != missing]
+                    path.write_text(json.dumps(dict(combined, packages=incomplete)))
+                    with self.subTest(missing=missing), self.assertRaisesRegex(ValueError, missing):
+                        validate_release_manifest(path)
+                    with self.assertRaisesRegex(ValueError, missing):
+                        inputs.check_install_plan(combined["packages"], f"Inst {missing} (0.0.1 repo)\n")
                 # Roll both packages and their matching source back to the last unsupervised release.
                 original = {row["package"]: row for row in manifest["packages"]}
                 with (
@@ -1835,6 +2077,10 @@ class ImageInputs(unittest.TestCase):
                     ("rpt-advanced-webrtc-gateway", "version", "0.1.0~alpha2-1"),
                     ("librptadv-sip-adapter2", "version", "0.1.0~alpha1-1"),
                     (inputs.CATALOG, "version", "2.0.0-1"),
+                    (inputs.CROSSPOINT, "version", "0.0.1-1"),
+                    (inputs.FACADE, "version", "0.1.0~alpha2-1"),
+                    (inputs.MEDIA, "source", "sofia"),
+                    (inputs.RING, "architecture", "all"),
                     (inputs.CATALOG, "architecture", "arm64"),
                     ("rpt-advanced-phone-gateway", "source", "sofia"),
                 ):

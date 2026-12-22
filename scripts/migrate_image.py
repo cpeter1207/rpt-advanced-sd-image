@@ -40,6 +40,7 @@ ADMISSION = (
 WATCHDOG = Path("/etc/rpt-advanced-watchdog/watchdog.json")
 SERVICES = ("rpt-advanced.service", "rpt-advanced-accounts.service", "nginx.service")
 SIGN_IN = ("rpt-advanced-dex.service", "rpt-advanced-oauth.service")
+MEDIA_RUNTIME = Path("/run/systemd/system")
 UNITS = (
     "rpt-advanced-api.service",
     "rpt-advanced-management.service",
@@ -448,6 +449,58 @@ def require_inactive(unit):
     require(state.stdout.strip() == "inactive", f"{unit} is not idle")
 
 
+def require_media_idle(units, load):
+    """Do not mistake a start waiting on dependencies for an idle worker."""
+    for unit in units:
+        try:
+            state = run("systemctl", "show", "--all",
+                        "--property=LoadState,ActiveState,MainPID,ControlPID,Result,Job", unit,
+                        capture_output=True, text=True).stdout
+        except subprocess.CalledProcessError as error:
+            if load != "not-found" or error.returncode != 4:
+                raise
+            state = error.stdout or ""
+        # With --all systemd reports the empty Job property explicitly.
+        expected = ["ActiveState=inactive", "ControlPID=0", "Job=", f"LoadState={load}",
+                    "MainPID=0", "Result=success"]
+        require(sorted(state.splitlines()) == expected,
+                f"{unit} must be {load} and cleanly inactive with no queued job")
+
+
+def mask_identity(path):
+    link = path.lstat()
+    require(stat.S_ISLNK(link.st_mode) and path.readlink() == Path("/dev/null"),
+            f"unexpected runtime mask for {path.name}")
+    return link.st_dev, link.st_ino, link.st_ctime_ns
+
+
+def mask_media(units):
+    """Create only our own masks, even when neither vendor file exists yet."""
+    masks = {}
+    for unit in units:
+        path = MEDIA_RUNTIME / unit
+        path.symlink_to("/dev/null")
+        masks[path] = mask_identity(path)
+    if masks:
+        run("systemctl", "daemon-reload")
+        require_media_idle(units, "masked")
+    return masks
+
+
+def release_media(masks):
+    """On a failed check keep station admission closed and retain the clone."""
+    if not masks:
+        return
+    units = tuple(path.name for path in masks)
+    require_media_idle(units, "masked")
+    for path, original in masks.items():
+        require(mask_identity(path) == original, f"runtime mask changed for {path.name}")
+    for path in masks:
+        path.unlink()
+    run("systemctl", "daemon-reload")
+    require_media_idle(units, "loaded")
+
+
 def migrate(manifest):
     checkpoint = read_json(checkpoint_path())
     verify_original(checkpoint)
@@ -476,9 +529,16 @@ def migrate(manifest):
     for unit in (*paused, *SIGN_IN):
         run("systemctl", "is-active", "--quiet", unit)
     pins, selected = stage(manifest)
+    media = inputs.MEDIA_UNITS if inputs.MEDIA in inputs.pinned_packages(manifest["packages"]) else ()
     # Recheck under both leases after downloads. Never interrupt an active job.
     with management_lease() if enrolled else nullcontext():
         verify_original(checkpoint)
+        if media:
+            installed = any(pin.startswith(inputs.MEDIA + "=") for pin in checkpoint.get("provider_versions", ()))
+            require_media_idle(media, "loaded" if installed else "not-found")
+            for unit in media:
+                path = MEDIA_RUNTIME / unit
+                require(not path.exists() and not path.is_symlink(), f"existing runtime unit for {unit}")
         if enrolled:
             renewal = "rpt-advanced-watchdog-renew"
             run("systemctl", "stop", renewal + ".timer")
@@ -497,9 +557,11 @@ def migrate(manifest):
         require(inputs.signed_candidates(manifest) == pins, "cohort changed during staging")
         verify_cache(manifest["packages"])
         require(install_plan(manifest, pins, "--no-download") == selected, "APT plan changed during staging")
+        masks = mask_media(media)
         run(*APT, "--no-download", "install", *pins)
         require_inactive("rpt-advanced.service")
         require_inactive("rpt-advanced-api.service")
+        require_media_idle(media, "masked")
         if enrolled:
             require(management_state() == checkpoint["management"], "management state changed")
     helper(inputs.MANAGEMENT)
@@ -539,6 +601,7 @@ def migrate(manifest):
         require(management_state() == checkpoint["management"], "management state changed")
     else:
         image.write(image.MANAGEMENT / "enabled", "")
+    release_media(masks)
     run("systemctl", "unmask", "--runtime", *paused)
     run("systemctl", "daemon-reload")
     run("systemctl", "enable", *UNITS)
@@ -559,6 +622,7 @@ def migrate(manifest):
     ):
         run("systemctl", "is-active", "--quiet", unit)
     inputs.verify_gateway_sockets(manifest["packages"])
+    inputs.verify_media_units(manifest["packages"])
     verify_activation(checkpoint["identity"]["host"], checkpoint["active_revision"])
 
 
