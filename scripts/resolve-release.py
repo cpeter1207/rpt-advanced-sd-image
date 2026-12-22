@@ -13,8 +13,11 @@ from tempfile import TemporaryDirectory
 
 from inputs import (
     COHORT,
+    CROSSPOINT,
     EXTERNAL_PACKAGES,
     EXTERNAL_PUBLISHERS,
+    FACADE,
+    MEDIA,
     OWNERS,
     PROVIDERS,
     asterisk_package,
@@ -133,6 +136,8 @@ def resolve(repositories, requested):
                     binary = Path(directory) / f"{owner}.deb"
                     fetch_verified(item["url"], item["sha256"], binary)
                     external.update(required_providers(owner, binary))
+                if MEDIA in external:
+                    external.update({CROSSPOINT, FACADE})
                 active = {EXTERNAL_PUBLISHERS[name] for name in external}
                 require(active.issubset(repositories), "missing provider publisher")
             partials.append((repository, partial))

@@ -29,13 +29,23 @@ GATEWAY_PACKAGES = {
 }
 CATALOG = "rpt-advanced-lang-en-us"
 SOFIA = "libsofia-sip-ua0"
+MEDIA = "rpt-advanced-media"
+CROSSPOINT = "librptadv-audio-crosspoint1"
+FACADE = "librptadvmedia1"
+RING = "librate-adjusting-pcm-ring3"
+MEDIA_PACKAGES = {MEDIA, CROSSPOINT}
+MEDIA_UNITS = ("rpt-advanced-media.service", "rpt-advanced-speech.service")
+MEDIA_DEPENDS = {FACADE, RING, "librptadv-file-adapter2", "librptadv-speech-adapter2",
+                 "ffmpeg", "libopus0", "libsystemd0"}
 PRODUCT_PACKAGES = {
     CATALOG: (CATALOG, "1.0.0-1"),
-    "librptadvmedia1": ("librptadvmedia", "0.1.0~alpha2-1"),
+    FACADE: ("librptadvmedia", "0.1.0~alpha2-1"),
 }
-PROVIDERS = GATEWAY_PACKAGES | PRODUCT_PACKAGES
+# The first worker version is selected from an authenticated release, never guessed here.
+PROVIDERS = GATEWAY_PACKAGES | PRODUCT_PACKAGES | dict.fromkeys(MEDIA_PACKAGES, (MEDIA, None))
 GATEWAY_WORKERS = {name for name in GATEWAY_PACKAGES if name.endswith("-gateway")}
-OWNERS = {"rpt-advanced": GATEWAY_PACKAGES.keys() - {SOFIA}, "librptadv-product3": PRODUCT_PACKAGES.keys()}
+OWNERS = {"rpt-advanced": (GATEWAY_PACKAGES.keys() - {SOFIA}) | {MEDIA},
+          "librptadv-product3": PRODUCT_PACKAGES.keys()}
 EXTERNAL_PUBLISHERS = {name: f"cpeter1207/{repo}" for name, (repo, _) in PROVIDERS.items() if name != SOFIA}
 EXTERNAL_PACKAGES = EXTERNAL_PUBLISHERS.keys()
 # The standalone package depends on the same binary version for all of these.
@@ -120,29 +130,67 @@ def asterisk_package(name):
 def required_providers(owner, binary):
     """Select the external runtime packages declared by this verified .deb."""
     depends = subprocess.check_output(["dpkg-deb", "--field", binary, "Depends"], text=True)
+    candidates = MEDIA_DEPENDS if owner == MEDIA else OWNERS[owner]
     declared = set()
     for group in depends.split(","):
-        choices = {term.strip().split()[0].split(":")[0] for term in group.split("|") if term.strip()}
-        if choices & OWNERS[owner]:
-            require(len(choices) == 1, "incomplete mandatory provider dependencies")
+        choices = {term.partition("(")[0].strip().split(":")[0] for term in group.split("|") if term.strip()}
+        if choices & candidates:
+            require(len(choices) == 1 and "|" not in group, "incomplete mandatory provider dependencies")
+            if MEDIA in choices or (owner == MEDIA and FACADE in choices):
+                # Require the same one direct minimum as the signed package fixture.
+                name, = choices
+                require(name not in declared and
+                        re.fullmatch(rf"{name}\s*\(>=\s*([0-9][\w.+:~\-]*)\s*\)", group.strip(), re.ASCII),
+                        f"missing mandatory media version in {owner}")
             declared.update(choices)
-    if owner == "rpt-advanced" and declared:
+    if owner == "rpt-advanced" and declared & GATEWAY_PACKAGES.keys():
         require(GATEWAY_WORKERS <= declared, "incomplete mandatory gateway dependencies")
-        return OWNERS[owner]
+        declared.update(GATEWAY_PACKAGES.keys() - {SOFIA})
     return declared
 
 
 def check_providers(name, binary, minimum):
+    if name == MEDIA:
+        require(required_providers(name, binary) == MEDIA_DEPENDS, "incomplete media runtime dependencies")
     if name in OWNERS:
-        require(required_providers(name, binary) == OWNERS[name] & minimum.keys(),
-                f"provider selection disagrees with {name}")
+        declared = required_providers(name, binary)
+        expected = OWNERS[name] & minimum.keys()
+        if name == "librptadv-product3" and MEDIA in minimum and FACADE not in declared:
+            # A migrated Product may delegate all facade calls to the worker.
+            expected.discard(FACADE)
+        require(declared == expected, f"provider selection disagrees with {name}")
 
 
 def pinned_packages(packages):
-    selected = {item["package"] for item in packages} & EXTERNAL_PACKAGES
+    rows = {item["package"]: item for item in packages}
+    selected = rows.keys() & EXTERNAL_PACKAGES
     if selected & GATEWAY_PACKAGES.keys():
         selected.update(GATEWAY_PACKAGES)
-    return MINIMUM | {name: PROVIDERS[name][1] for name in sorted(selected)}
+    minimum = MINIMUM | {name: PROVIDERS[name][1] for name in sorted(selected)}
+    if selected & MEDIA_PACKAGES:
+        # The ring already has a publisher. Use its exact signed bytes too.
+        for name in (MEDIA, CROSSPOINT, FACADE, RING):
+            require(name in rows, f"missing media package: {name}")
+        for name in (MEDIA, CROSSPOINT, RING):
+            minimum[name] = rows[name]["version"]
+        minimum[FACADE] = "0.1.0~alpha3-1"
+    return minimum
+
+
+def verify_media_units(packages):
+    """Type=notify readiness is visible without access to either private socket."""
+    if MEDIA not in pinned_packages(packages):
+        return
+    for unit in MEDIA_UNITS:
+        state = subprocess.check_output(
+            ["systemctl", "show", "--property=ActiveState,SubState,Type,NotifyAccess", unit], text=True
+        )
+        require(
+            sorted(state.splitlines()) == [
+                "ActiveState=active", "NotifyAccess=main", "SubState=running", "Type=notify"
+            ],
+            f"{unit} is not ready",
+        )
 
 
 def verify_gateway_sockets(packages):
@@ -167,6 +215,10 @@ def check_cohort(versions, minimum):
         require(subprocess.run(["dpkg", "--compare-versions", versions[name], "ge", floor],
                                check=False).returncode == 0,
                 f"{name} is below the image minimum")
+    if MEDIA in minimum:
+        require(versions[MEDIA] == versions[CROSSPOINT], f"{CROSSPOINT} must match {MEDIA}")
+        require(subprocess.run(["dpkg", "--compare-versions", versions["rpt-advanced"], "gt", minimum["rpt-advanced"]],
+                               check=False).returncode == 0, "rpt-advanced predates media worker support")
     if CATALOG in minimum:
         require(subprocess.run(["dpkg", "--compare-versions", versions[CATALOG], "lt", "2~"],
                                check=False).returncode == 0, f"incompatible catalog: {CATALOG}")
@@ -248,6 +300,11 @@ def validate_release_manifest(path, *, component=None):
     if not component:
         minimum = pinned_packages(packages)
         required = COHORT | {name: "all" if name == CATALOG else "arm64" for name in minimum.keys() & PROVIDERS.keys()}
+        if MEDIA in minimum:
+            required[RING] = "arm64"
+            sources_by_package = {item["package"]: item["source"] for item in packages}
+            require(sources_by_package[MEDIA] == sources_by_package[CROSSPOINT],
+                    f"{CROSSPOINT} must share the {MEDIA} source release")
         for name, architecture in required.items():
             require(names.get(name) == architecture, f"missing required {architecture} package: {name}")
         check_cohort({item["package"]: item["version"] for item in packages}, minimum)
@@ -456,6 +513,7 @@ def main():
     elif args.command == "verify-gateway-sockets":
         manifest = validate_release_manifest(Path(args.input))
         verify_gateway_sockets(manifest["packages"])
+        verify_media_units(manifest["packages"])
     else:
         selected = read_json(UPSTREAM)[args.input]
         if args.command == "upstream":
