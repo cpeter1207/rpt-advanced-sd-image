@@ -336,10 +336,10 @@ def configure(identity, service, nginx, accounts, watchdog):
 
 def verify_cache(packages, cache=Path("/var/cache/apt/archives")):
     """Confirm APT downloaded the selected release even with another source enabled."""
-    minimum = inputs.pinned_packages(packages)
+    selected = inputs.selected_versions(packages)
     for item in packages:
         name, version = item["package"], item["version"]
-        if name not in minimum:
+        if name not in selected:
             continue
         filename = f"{name}_{version.replace(':', '%3a')}_{item['architecture']}.deb"
         path = cache / filename
@@ -350,7 +350,7 @@ def verify_cache(packages, cache=Path("/var/cache/apt/archives")):
         with path.open("rb") as stream:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
         require(digest == item["sha256"], f"wrong cached candidate: {name}")
-        inputs.check_providers(name, path, minimum)
+        inputs.check_providers(name, path, selected)
 
 
 def install_plan(manifest, pins, *options):

@@ -1683,6 +1683,14 @@ class ImageInputs(unittest.TestCase):
                 with self.subTest(dep=dep), self.assertRaisesRegex(ValueError, "mandatory"):
                     inputs.required_providers("rpt-advanced", "controller.deb")
 
+    def test_selected_worker_must_meet_the_controller_dependency(self):
+        with patch.object(inputs.subprocess, "check_output", return_value="rpt-advanced-media (>= 0.1.2)"):
+            for version in ("0.1.2", "0.1.2-1", "0.1.10"):
+                inputs.check_providers("rpt-advanced", "controller.deb", {inputs.MEDIA: version})
+            for version in ("0.1.1", "0.1.2~rc1"):
+                with self.subTest(version=version), self.assertRaisesRegex(ValueError, inputs.MEDIA):
+                    inputs.check_providers("rpt-advanced", "controller.deb", {inputs.MEDIA: version})
+
     def test_worker_requires_real_dependencies_even_without_a_direct_product_facade(self):
         dependencies = {
             "librptadvmedia1 (>= 1.0.0-1)", "librate-adjusting-pcm-ring3 (>= 3.0.0~alpha6)",
@@ -1696,6 +1704,8 @@ class ImageInputs(unittest.TestCase):
                 inputs.check_providers("librptadv-product3", "product.deb", {inputs.FACADE: "1.0.0-1"})
             query.return_value = ", ".join(dependencies)
             inputs.check_providers(inputs.MEDIA, "worker.deb", minimum)
+            with self.assertRaisesRegex(ValueError, inputs.FACADE):
+                inputs.check_providers(inputs.MEDIA, "worker.deb", minimum | {inputs.FACADE: "1.0.0~rc1"})
             for missing in dependencies:
                 query.return_value = ", ".join(dependencies - {missing})
                 with self.subTest(missing=missing), self.assertRaisesRegex(ValueError, "media"):
@@ -1985,7 +1995,7 @@ class ImageInputs(unittest.TestCase):
                 release.resolve(list(pins), dict(requested, manifest_sha256="b" * 64))
             with patch.dict(requested, repository=publishers[0]), self.assertRaisesRegex(ValueError, "inactive"):
                 release.resolve(publishers, requested)
-            external.side_effect = lambda name, binary: inputs.OWNERS[name]
+            external.side_effect = lambda name, binary, **_: inputs.OWNERS[name]
             with self.assertRaisesRegex(ValueError, "missing provider publisher"):
                 release.resolve(list(pins), requested)
             pins.update(dict.fromkeys(release.EXTERNAL_REPOS, "v1.0.0"))
@@ -2005,11 +2015,11 @@ class ImageInputs(unittest.TestCase):
                     "architecture": "all" if name == inputs.CATALOG else "arm64", "sha256": "b" * 64,
                     "url": inputs.PUBLIC_RELEASES[name] + tag + "/" + name + ".deb",
                 })
-            external.side_effect = lambda name, binary: (
+            external.side_effect = lambda name, binary, **_: (
                 inputs.OWNERS[name] - {inputs.MEDIA} if name == "rpt-advanced" else set()
             )
             gateways, selected = release.resolve(publishers, requested)
-            external.side_effect = lambda name, binary: inputs.OWNERS[name]
+            external.side_effect = lambda name, binary, **_: inputs.OWNERS[name]
             self.assertEqual(selected[ASL_PUBLISHER]["tag"], "v0.1.0-alpha5")
             rows = {row["package"]: row for row in gateways["packages"]}
             self.assertTrue({inputs.CATALOG, inputs.FACADE, inputs.MEDIA, inputs.CROSSPOINT}.isdisjoint(rows))
@@ -2033,9 +2043,22 @@ class ImageInputs(unittest.TestCase):
             for row in manifest["packages"]:
                 if row["package"] in inputs.STATION_PACKAGES:
                     row["version"] = "1.0.0-1"
-            external.side_effect = lambda name, binary: inputs.OWNERS[name] - {inputs.FACADE}
+            external.side_effect = lambda name, binary, **_: inputs.OWNERS[name] - {inputs.FACADE}
 
-            combined, cohort = release.resolve(publishers, requested)
+            # Parse the real dependency fields before writing the combined manifest.
+            def depends(command, *, text):
+                owner = command[2].stem
+                self.assertEqual(command[3], "Depends")
+                names = inputs.OWNERS[owner] - {inputs.FACADE}
+                return ", ".join(worker_dep if name == inputs.MEDIA else name for name in sorted(names))
+
+            with (patch.object(release, "required_providers", inputs.required_providers),
+                  patch.object(inputs.subprocess, "check_output", side_effect=depends)):
+                worker_dep = "rpt-advanced-media (>= 1.0.0-2)"
+                with self.assertRaisesRegex(ValueError, inputs.MEDIA):
+                    release.resolve(publishers, requested)
+                worker_dep = "rpt-advanced-media (>= 1.0.0-1)"
+                combined, cohort = release.resolve(publishers, requested)
             self.assertEqual(set(cohort), set(publishers))
             with tempfile.TemporaryDirectory() as tmp:
                 path = Path(tmp) / "packages.json"

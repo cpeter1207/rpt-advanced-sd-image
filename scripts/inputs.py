@@ -127,8 +127,8 @@ def asterisk_package(name):
     return name == "app-rpt-advanced" or name.startswith("librptadv-control-asterisk-adapter")
 
 
-def required_providers(owner, binary):
-    """Select the external runtime packages declared by this verified .deb."""
+def required_providers(owner, binary, *, floors=None):
+    """Select the providers and optionally collect direct media version requirements."""
     depends = subprocess.check_output(["dpkg-deb", "--field", binary, "Depends"], text=True)
     candidates = MEDIA_DEPENDS if owner == MEDIA else OWNERS[owner]
     declared = set()
@@ -139,9 +139,10 @@ def required_providers(owner, binary):
             if MEDIA in choices or (owner == MEDIA and FACADE in choices):
                 # Require the same one direct minimum as the signed package fixture.
                 name, = choices
-                require(name not in declared and
-                        re.fullmatch(rf"{name}\s*\(>=\s*([0-9][\w.+:~\-]*)\s*\)", group.strip(), re.ASCII),
-                        f"missing mandatory media version in {owner}")
+                match = re.fullmatch(rf"{name}\s*\(>=\s*([0-9][\w.+:~\-]*)\s*\)", group.strip(), re.ASCII)
+                require(name not in declared and match, f"missing mandatory media version in {owner}")
+                if floors is not None:
+                    floors[name] = match[1]
             declared.update(choices)
     if owner == "rpt-advanced" and declared & GATEWAY_PACKAGES.keys():
         require(GATEWAY_WORKERS <= declared, "incomplete mandatory gateway dependencies")
@@ -149,16 +150,20 @@ def required_providers(owner, binary):
     return declared
 
 
-def check_providers(name, binary, minimum):
+def check_providers(name, binary, versions):
+    if name != MEDIA and name not in OWNERS:
+        return
+    floors = {}
+    declared = required_providers(name, binary, floors=floors)
     if name == MEDIA:
-        require(required_providers(name, binary) == MEDIA_DEPENDS, "incomplete media runtime dependencies")
-    if name in OWNERS:
-        declared = required_providers(name, binary)
-        expected = OWNERS[name] & minimum.keys()
-        if name == "librptadv-product3" and MEDIA in minimum and FACADE not in declared:
+        require(declared == MEDIA_DEPENDS, "incomplete media runtime dependencies")
+    else:
+        expected = OWNERS[name] & versions.keys()
+        if name == "librptadv-product3" and MEDIA in versions and FACADE not in declared:
             # A migrated Product may delegate all facade calls to the worker.
             expected.discard(FACADE)
         require(declared == expected, f"provider selection disagrees with {name}")
+    check_minimum_versions(versions, floors)
 
 
 def pinned_packages(packages):
@@ -175,6 +180,12 @@ def pinned_packages(packages):
             minimum[name] = rows[name]["version"]
         minimum[FACADE] = "0.1.0~alpha3-1"
     return minimum
+
+
+def selected_versions(packages):
+    """Keep the required provider set, but compare Depends with the actual selections."""
+    versions = {item["package"]: item["version"] for item in packages}
+    return {name: versions.get(name) for name in pinned_packages(packages)}
 
 
 def verify_media_units(packages):
@@ -209,12 +220,17 @@ def verify_gateway_sockets(packages):
         require(path.is_socket(), f"missing gateway socket: {path}")
 
 
+def check_minimum_versions(versions, minimum):
+    for name, floor in minimum.items():
+        require(versions.get(name) and
+                subprocess.run(["dpkg", "--compare-versions", versions[name], "ge", floor],
+                               check=False).returncode == 0,
+                f"{name} is below the image minimum {floor}")
+
+
 def check_cohort(versions, minimum):
     """Only install releases that agree on the sole HTTPS owner."""
-    for name, floor in minimum.items():
-        require(subprocess.run(["dpkg", "--compare-versions", versions[name], "ge", floor],
-                               check=False).returncode == 0,
-                f"{name} is below the image minimum")
+    check_minimum_versions(versions, minimum)
     if MEDIA in minimum:
         require(versions[MEDIA] == versions[CROSSPOINT], f"{CROSSPOINT} must match {MEDIA}")
         require(subprocess.run(["dpkg", "--compare-versions", versions["rpt-advanced"], "gt", minimum["rpt-advanced"]],
@@ -466,6 +482,7 @@ def fetch_verified(url, sha256, target):
 def fetch_packages(manifest, directory):
     directory.mkdir(exist_ok=False)
     verified_sources = set()
+    versions = selected_versions(manifest["packages"])
     for item in manifest["packages"]:
         name = item["package"]
         if (name in (MANAGEMENT, API) or name in PROVIDERS) and item["source"] not in verified_sources:
@@ -481,7 +498,7 @@ def fetch_packages(manifest, directory):
                 ["dpkg-deb", "--field", target, field.capitalize()], text=True
             ).strip()
             require(output == item[field], f"package {name} has unexpected {field}")
-        check_providers(name, target, pinned_packages(manifest["packages"]))
+        check_providers(name, target, versions)
 
 
 def main():

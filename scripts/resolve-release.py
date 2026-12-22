@@ -22,6 +22,7 @@ from inputs import (
     PROVIDERS,
     asterisk_package,
     check_management_publisher,
+    check_minimum_versions,
     fetch_verified,
     read_json,
     require,
@@ -106,6 +107,7 @@ def resolve(repositories, requested):
         cohort = {}
         require(repositories.count(CONTROLLER) == 1, "missing or duplicate controller publisher")
         external = set()
+        floors = {}
         active = set()
         for repository in sorted(repositories, key=lambda repo: repo != CONTROLLER):
             if repository in EXTERNAL_REPOS and repository not in active:
@@ -135,7 +137,7 @@ def resolve(repositories, requested):
                     item = packages[owner]
                     binary = Path(directory) / f"{owner}.deb"
                     fetch_verified(item["url"], item["sha256"], binary)
-                    external.update(required_providers(owner, binary))
+                    external.update(required_providers(owner, binary, floors=floors))
                 if MEDIA in external:
                     external.update({CROSSPOINT, FACADE})
                 active = {EXTERNAL_PUBLISHERS[name] for name in external}
@@ -146,6 +148,7 @@ def resolve(repositories, requested):
     combined = combine(partials)
     selected = {item["package"] for item in combined["packages"]} & EXTERNAL_PACKAGES
     require(selected == external, "incomplete provider selection")
+    check_minimum_versions({item["package"]: item["version"] for item in combined["packages"]}, floors)
     return combined, cohort
 
 
