@@ -7,5 +7,5 @@ Before=rpt-advanced.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/usr/bin/systemd-tmpfiles --create --prefix=/run/rpt-advanced-control /usr/lib/tmpfiles.d/rpt-advanced-api.conf
-ExecStart=/usr/bin/test -d /run/rpt-advanced-control
+# Match rpt-advanced-api.conf after both package accounts have been created.
+ExecStart=/usr/bin/install -d -m 2750 -o rpt-advanced -g rpt-advanced-api /run/rpt-advanced-control
