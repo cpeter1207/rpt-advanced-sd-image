@@ -828,6 +828,12 @@ class FirstBootApt(unittest.TestCase):
                 self.assertFalse((root / "external-api").exists())
                 ordering = (root / "units/rpt-advanced.service.d/image-order.conf").read_text()
                 self.assertNotIn("rpt-advanced-accounts.service", ordering)
+                control = "rpt-advanced-image-control.service"
+                self.assertIn(control, ordering)
+                self.assertEqual(
+                    (root / "units" / control).read_bytes(),
+                    (ROOT / "overlay/etc/systemd/system" / control).read_bytes(),
+                )
                 calls = [call.args for call in run.call_args_list]
                 stopped = calls.index(("systemctl", "disable", "--now", "rpt-advanced-image-renew.timer"))
                 self.assertLess(calls.index((*migration.APT, "--download-only", "install", *pins)), stopped)
