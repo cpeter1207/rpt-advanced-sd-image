@@ -168,6 +168,45 @@ done
 
 stage='verify controller, services, timers, and firewall'
 "${remote[@]}" 'sh -seu' >"$logs/smoke-services.log" <<'SH'
+    if ! sudo test -f /var/lib/rpt-advanced/image-activated; then
+        # Restrict public diagnostics to systemd result fields and known labels.
+        for unit in rpt-advanced.service rpt-advanced-api.service \
+            rpt-advanced-image-activate.service rpt-advanced-image-provision.service \
+            rpt-advanced-media.service rpt-advanced-speech.service; do
+            echo "Boot status for $unit" >&2
+            systemctl show "$unit" -p ActiveState -p SubState -p Result -p NRestarts \
+                -p ExecMainCode -p ExecMainStatus >&2 || :
+        done
+        sudo journalctl -b -u rpt-advanced.service -u rpt-advanced-image-activate.service \
+            -u rpt-advanced-media.service -u rpt-advanced-speech.service \
+            --no-pager -o cat 2>/dev/null | LC_ALL=C awk '
+            /standalone product startup failed/ { seen["product startup"]++ }
+            /standalone product shutdown failed/ { seen["product shutdown"]++ }
+            /cannot load required provider/ { seen["load provider"]++ }
+            /cannot initialize required provider/ { seen["initialize provider"]++ }
+            /required provider .* (has (no|an incompatible|an incomplete))/ { seen["provider interface"]++ }
+            /cannot open shared object file/ { seen["shared object"]++ }
+            /ervice provisioning|configuration invalid|invalid configuration/ { seen["configuration"]++ }
+            /Permission denied|permission denied/ { seen["permission denied"]++ }
+            /No such file or directory/ { seen["missing path"]++ }
+            /Address already in use/ { seen["address in use"]++ }
+            /Connection refused/ { seen["connection refused"]++ }
+            /[Tt]imed out|[Tt]imeout/ { seen["timeout"]++ }
+            /[Pp]anicked at/ { seen["panic"]++ }
+            /[Ss]peech/ { seen["speech"]++ }
+            /[Mm]edia/ { seen["media"]++ }
+            /[Cc]ache/ { seen["cache"]++ }
+            /[Cc]atalog/ { seen["catalog"]++ }
+            /[Vv]oice/ { seen["voice"]++ }
+            /[Aa]dapter/ { seen["adapter"]++ }
+            /[Gg]ateway/ { seen["gateway"]++ }
+            /[Ss]tore[ :]/ { seen["store"]++ }
+            /[Ss]andbox/ { seen["sandbox"]++ }
+            /[Rr]ead-only file system/ { seen["read-only path"]++ }
+            /^rpt-advanced: / { seen["controller diagnostic"]++ }
+            END { for (kind in seen) print "Boot category", kind, seen[kind] }
+        ' >&2 || :
+    fi
     sudo test -f /var/lib/rpt-advanced/image-activated
     sudo test -f /etc/rpt-advanced-management/enabled
     sudo test -f /etc/rpt-advanced-management/station-probe
