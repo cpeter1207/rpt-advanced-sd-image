@@ -177,6 +177,14 @@ stage='verify controller, services, timers, and firewall'
             systemctl show "$unit" -p ActiveState -p SubState -p Result -p NRestarts \
                 -p ExecMainCode -p ExecMainStatus >&2 || :
         done
+        for path in /run/rpt-advanced-control /run/rpt-advanced-control/api.sock \
+            /run/rpt-advanced-media /run/rpt-advanced-speech /var/lib/rpt-advanced; do
+            if sudo test -e "$path"; then
+                sudo stat -c '%n %a %u:%g' "$path" >&2 || :
+            else
+                echo "Missing service path $path" >&2
+            fi
+        done
         sudo journalctl -b -u rpt-advanced.service -u rpt-advanced-image-activate.service \
             -u rpt-advanced-media.service -u rpt-advanced-speech.service \
             --no-pager -o cat 2>/dev/null | LC_ALL=C awk '
@@ -189,19 +197,12 @@ stage='verify controller, services, timers, and firewall'
             /ervice provisioning|configuration invalid|invalid configuration/ { seen["configuration"]++ }
             /Permission denied|permission denied/ { seen["permission denied"]++ }
             /No such file or directory/ { seen["missing path"]++ }
-            /Address already in use/ { seen["address in use"]++ }
             /Connection refused/ { seen["connection refused"]++ }
             /[Tt]imed out|[Tt]imeout/ { seen["timeout"]++ }
             /[Pp]anicked at/ { seen["panic"]++ }
             /[Ss]peech/ { seen["speech"]++ }
             /[Mm]edia/ { seen["media"]++ }
-            /[Cc]ache/ { seen["cache"]++ }
             /[Cc]atalog/ { seen["catalog"]++ }
-            /[Vv]oice/ { seen["voice"]++ }
-            /[Aa]dapter/ { seen["adapter"]++ }
-            /[Gg]ateway/ { seen["gateway"]++ }
-            /[Ss]tore[ :]/ { seen["store"]++ }
-            /[Ss]andbox/ { seen["sandbox"]++ }
             /[Rr]ead-only file system/ { seen["read-only path"]++ }
             /^rpt-advanced: / { seen["controller diagnostic"]++ }
             END { for (kind in seen) print "Boot category", kind, seen[kind] }
