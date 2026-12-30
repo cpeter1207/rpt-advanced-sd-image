@@ -652,7 +652,7 @@ def main():
         verify_original(read_json(record), wait=True)
         print("Verified the original package, trust, store and active revision.")
     else:
-        migrate(inputs.validate_release_manifest(args.manifest))
+        migrate(inputs.validate_release_manifest(args.manifest, migration=True))
 
 
 if __name__ == "__main__":

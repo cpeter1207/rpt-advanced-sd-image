@@ -73,6 +73,7 @@ COHORT = {
     "librptadvschedule1": "arm64",
     "rpt-advanced-console": "all",
     "rpt-advanced-defaults": "all",
+    "rpt-advanced-doc": "all",
     "rpt-advanced-watchdog": "all",
 }
 PUBLIC_RELEASES = {
@@ -84,6 +85,7 @@ PUBLIC_RELEASES = {
     MANAGEMENT: "https://github.com/cpeter1207/rpt-advanced-management-releases/releases/download/",
     "rpt-advanced-console": "https://github.com/cpeter1207/rpt-advanced-web-console/releases/download/",
     "rpt-advanced-defaults": "https://github.com/cpeter1207/rpt-advanced-defaults/releases/download/",
+    "rpt-advanced-doc": "https://github.com/cpeter1207/rpt-advanced-doc/releases/download/",
     "rpt-advanced-watchdog": "https://github.com/cpeter1207/rpt-advanced-watchdog/releases/download/",
 }
 APT_INDEX = "https://cpeter1207.github.io/USBRadioPlus trixie/main arm64 Packages"
@@ -242,7 +244,7 @@ def check_cohort(versions, minimum):
         require(versions[name] == versions["rpt-advanced"], f"{name} must match rpt-advanced")
 
 
-def validate_release_manifest(path, *, component=None):
+def validate_release_manifest(path, *, component=None, migration=False):
     manifest = read_json(path)
     members = {"packages", "sources"}
     if component:
@@ -316,6 +318,8 @@ def validate_release_manifest(path, *, component=None):
     if not component:
         minimum = pinned_packages(packages)
         required = COHORT | {name: "all" if name == CATALOG else "arm64" for name in minimum.keys() & PROVIDERS.keys()}
+        if migration:
+            required.pop("rpt-advanced-doc")
         if MEDIA in minimum:
             required[RING] = "arm64"
             sources_by_package = {item["package"]: item["source"] for item in packages}
@@ -368,7 +372,7 @@ def verify_signed_selection(packages, index, candidates, holds):
         require(key in signed, f"wrong signed package identity: {name}")
 
 
-def signed_candidates(manifest):
+def signed_candidates(manifest, *, image_packages=()):
     """Use the same read-only preflight for native smoke and the old-image migration."""
     def output(*args):
         return subprocess.check_output(args, text=True, env=dict(os.environ, LC_ALL="C"))
@@ -387,7 +391,7 @@ def signed_candidates(manifest):
              and fields[0] == uri and fields[2] == "yes"]
     require(len(paths) == 1, "missing or ambiguous signed project index")
     index = output("/usr/lib/apt/apt-helper", "cat-file", paths[0])
-    minimum = pinned_packages(manifest["packages"])
+    minimum = set(pinned_packages(manifest["packages"])).union(image_packages)
     packages = [item for item in manifest["packages"] if item["package"] in minimum]
     candidates = {}
     for name in minimum:
@@ -439,7 +443,7 @@ def verify_clean_install(manifest, pins, status=Path("/var/lib/dpkg/status")):
     """Resolve the signed Standalone cohort without help from installed project packages."""
     project = {item["package"] for item in manifest["packages"]}
     # Keep the upgrade policy for other manifest packages, including shipped defaults.
-    targets = [*pins, *sorted(project.difference(pinned_packages(manifest["packages"])))]
+    targets = [*pins, *sorted(project.difference(pin.partition("=")[0] for pin in pins))]
     with TemporaryDirectory() as directory:
         isolated = Path(directory) / "status"
         with isolated.open("w", encoding="utf-8") as stream:
@@ -526,7 +530,7 @@ def main():
         check_install_plan(manifest["packages"], Path(args.output).read_text(encoding="utf-8"))
     elif args.command == "verify-signed":
         manifest = validate_release_manifest(Path(args.input))
-        verify_clean_install(manifest, signed_candidates(manifest))
+        verify_clean_install(manifest, signed_candidates(manifest, image_packages=("rpt-advanced-doc",)))
     elif args.command == "verify-gateway-sockets":
         manifest = validate_release_manifest(Path(args.input))
         verify_gateway_sockets(manifest["packages"])

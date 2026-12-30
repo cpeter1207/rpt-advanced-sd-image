@@ -210,6 +210,15 @@ stage='verify controller, services, timers, and firewall'
     sudo nft list chain inet rpt_advanced_image input
     sudo nft list chain inet rpt_advanced_oidc require_console_proxy
     dpkg-query -W rpt-advanced rpt-advanced-cli rpt-advanced-console rpt-advanced-watchdog rpt-advanced-management rpt-advanced-api librptadvcontrollerapi1 librptadvstatus1
+    test -s /usr/share/doc/rpt-advanced-doc/index.html
+    for entry in "8 rpt-advanced" "1 rpt-advanced-cli" "8 rpt-advanced-management" "8 rpt-advanced-store" "5 rpt_advanced.service.json"; do
+        section=${entry%% *}
+        page=${entry#* }
+        file=$(LC_ALL=C man -w "$section" "$page")
+        test "$(dpkg-query -S "$file")" = "rpt-advanced-doc: $file"
+        rendered=$(LC_ALL=C MANPAGER=cat man "$section" "$page")
+        test -n "$rendered"
+    done
     systemctl is-enabled rpt-advanced-watchdog.timer
     systemctl is-active rpt-advanced-watchdog.timer
     systemctl is-enabled rpt-advanced-watchdog-renew.timer

@@ -87,7 +87,7 @@ in_image sh -eu <<'SH'
         /run/rpt-image-packages/*.deb \
         nginx nftables openssh-server avahi-daemon network-manager openssl sudo \
         nfs-common cifs-utils fuse3 rclone \
-        python3-serial ca-certificates curl
+        python3-serial ca-certificates curl man-db
     for login in rpt-console-proxy rpt-advanced-dex rpt-advanced-oauth; do
         if ! getent passwd "$login" >/dev/null; then
             useradd --system --user-group --no-create-home --shell /usr/sbin/nologin "$login"
