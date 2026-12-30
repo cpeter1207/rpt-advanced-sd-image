@@ -1260,7 +1260,7 @@ class ImageInputs(unittest.TestCase):
 
     def test_api_and_its_signed_providers_are_one_image_cohort(self):
         inventory = inputs.read_json(ROOT / "inputs/components.json")
-        for name in ("rpt-advanced-api", "librptadvstatus", "librptadvcontrollerapi"):
+        for name in ("rpt-advanced-api", "rpt-advanced-api/librptadvstatus", "rpt-advanced-api/librptadvcontrollerapi"):
             self.assertEqual(inventory.count("cpeter1207/" + name), 1)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "manifest.json"
@@ -1809,7 +1809,7 @@ class ImageInputs(unittest.TestCase):
             query.return_value += ", librptadvmedia1 (>= 0.1.0~alpha2-1)"
             self.assertEqual(inputs.required_providers("librptadv-product3", "product.deb"),
                              {inputs.CATALOG, "librptadvmedia1"})
-            self.assertIn("cpeter1207/librptadvmedia", inputs.read_json(ROOT / "inputs/components.json"))
+            self.assertIn("cpeter1207/rpt-advanced-media/librptadvmedia", inputs.read_json(ROOT / "inputs/components.json"))
 
     def test_gateway_runtimes_and_catalog_keep_their_own_sources(self):
         publishers = {
@@ -1838,6 +1838,15 @@ class ImageInputs(unittest.TestCase):
             self.assertNotIn(packages[0] + "-dbgsym", selected)
         self.assertEqual(selected["libsofia-sip-ua0"].split("/")[-1], "rpt_advanced-0.1.0-alpha36.tar.gz")
         self.assertFalse(any(inputs.asterisk_package(name) for name in selected))
+
+    def test_service_tag_remains_independent_of_a_newer_library_tag(self):
+        repo = "cpeter1207/rpt-advanced-media"
+        tags = ("v0.1.3", "librptadvmedia/v0.1.0-alpha3")
+        rows = [{"tag_name": tag, "published_at": date, "draft": False,
+                 "assets": [{"name": release.ASSET}]} for date, tag in enumerate(tags, 1)]
+        with patch.object(release, "api", return_value=rows):
+            self.assertEqual(release.select_release(repo, "")["tag_name"], tags[0])
+            self.assertEqual(release.select_release(repo + "/librptadvmedia", "")["tag_name"], tags[1])
 
     def test_grouped_release_selection_keeps_components_independent(self):
         key = inputs.GROUPED[ASL_PUBLISHER]

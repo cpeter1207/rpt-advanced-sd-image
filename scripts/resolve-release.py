@@ -61,21 +61,24 @@ def select_release(key, tag):
     repository, scope = publisher_scope(key)
     version = r"v1\.[0-9]+\.[0-9]+" if repository == CATALOG_PUBLISHER else r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9.]+)?"
     scoped_tag = re.escape(scope) + "/" + version
+    mixed = repository in {"cpeter1207/rpt-advanced-media", "cpeter1207/rpt-advanced-api"}
     if tag:
+        if mixed and not scope:
+            require(re.fullmatch(version, tag), "invalid service tag")
         if scope:
             require(re.fullmatch(scoped_tag, tag), "invalid scoped component tag")
         release = api(f"/repos/{repository}/releases/tags/{urllib.parse.quote(tag, safe='')}")
         require(not release["draft"], f"the requested release is a draft: {repository}")
         return release
     releases = api(f"/repos/{repository}/releases?per_page=100")
-    if scope:
+    if scope or mixed:
         page = 1
         batch = releases
         while len(batch) == 100:
             page += 1
             batch = api(f"/repos/{repository}/releases?per_page=100&page={page}")
             releases = releases + batch
-        releases = [row for row in releases if re.fullmatch(scoped_tag, row["tag_name"])]
+        releases = [row for row in releases if re.fullmatch(scoped_tag if scope else version, row["tag_name"])]
     published = [
         release for release in releases
         if not release["draft"] and release["published_at"] and manifest_asset(release)
@@ -116,7 +119,7 @@ def combine(partials):
 def resolve(repositories, requested):
     check_management_publisher(repositories)
     requested_repo = requested.get("repository")
-    if requested_repo in {publisher_scope(key)[0] for key in GROUPED.values()}:
+    if "/" in str(requested.get("tag", "")) and requested_repo in {publisher_scope(key)[0] for key in GROUPED.values()}:
         requested_repo += "/" + str(requested.get("tag", "")).split("/")[0]
     external_keys = {name: GROUPED.get(repo, repo) if GROUPED.get(repo) in repositories else repo
                      for name, repo in EXTERNAL_PUBLISHERS.items()}
