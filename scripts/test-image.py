@@ -1260,7 +1260,7 @@ class ImageInputs(unittest.TestCase):
 
     def test_api_and_its_signed_providers_are_one_image_cohort(self):
         inventory = inputs.read_json(ROOT / "inputs/components.json")
-        for name in ("rpt-advanced-api", "librptadvstatus", "librptadvcontrollerapi"):
+        for name in ("rpt-advanced-api", "rpt-advanced-api/librptadvstatus", "rpt-advanced-api/librptadvcontrollerapi"):
             self.assertEqual(inventory.count("cpeter1207/" + name), 1)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "manifest.json"
@@ -1809,7 +1809,7 @@ class ImageInputs(unittest.TestCase):
             query.return_value += ", librptadvmedia1 (>= 0.1.0~alpha2-1)"
             self.assertEqual(inputs.required_providers("librptadv-product3", "product.deb"),
                              {inputs.CATALOG, "librptadvmedia1"})
-            self.assertIn("cpeter1207/librptadvmedia", inputs.read_json(ROOT / "inputs/components.json"))
+            self.assertIn("cpeter1207/rpt-advanced-media/librptadvmedia", inputs.read_json(ROOT / "inputs/components.json"))
 
     def test_gateway_runtimes_and_catalog_keep_their_own_sources(self):
         publishers = {
