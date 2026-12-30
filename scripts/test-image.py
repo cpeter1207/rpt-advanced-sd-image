@@ -1820,7 +1820,7 @@ class ImageInputs(unittest.TestCase):
         for name, packages in publishers.items():
             repo = "cpeter1207/" + name
             partials.append((inputs.GROUPED.get(repo, repo), {"packages": [{"package": p} for p in packages + [packages[0] + "-dbgsym"]],
-                                    "sources": {repo: {"url": repo}}}))
+                                    "sources": {release.publisher_scope(inputs.GROUPED.get(repo, repo))[0]: {"url": repo}}}))
         inventory = inputs.read_json(ROOT / "inputs/components.json")
         for repo, _ in partials:
             self.assertEqual(inventory.count(repo), 1)
