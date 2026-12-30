@@ -81,6 +81,10 @@ DSP_COMPONENTS = {
 }
 GROUPED = {f"cpeter1207/{unit}": f"cpeter1207/rpt-advanced-DSP/{unit}" for unit in DSP_COMPONENTS}
 GROUPED.update({
+    f"cpeter1207/{unit}": f"cpeter1207/rpt-advanced-network-services/{unit}"
+    for unit in ("librptadvecholink", "librptadviax2", "rptadv-sip-adapter")
+})
+GROUPED.update({
     f"cpeter1207/rpt-advanced-{unit}-gateway": f"cpeter1207/rpt-advanced-network-services/{unit}"
     for unit in ("asl", "echolink", "phone", "webrtc")
 })
