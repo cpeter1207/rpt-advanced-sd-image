@@ -1470,7 +1470,7 @@ class ImageInputs(unittest.TestCase):
     def test_requires_the_released_factory_defaults(self):
         repository = "cpeter1207/rpt-advanced-defaults"
         inventory = json.loads((ROOT / "inputs/components.json").read_text(encoding="utf-8"))
-        self.assertIn(repository, inventory)
+        self.assertIn(inputs.CONTROLLER_KEYS["rpt-advanced-defaults"], inventory)
         with tempfile.TemporaryDirectory() as directory:
             manifest = Path(directory) / "packages.json"
             value = self.manifest()
