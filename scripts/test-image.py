@@ -1227,14 +1227,14 @@ class ImagerCatalog(unittest.TestCase):
 class ImageInputs(unittest.TestCase):
     def test_inventory_uses_the_public_management_release_repository(self):
         inventory = inputs.read_json(ROOT / "inputs/components.json")
-        self.assertEqual(inventory.count(MANAGEMENT_PUBLISHER), 1)
+        self.assertEqual(inventory.count("cpeter1207/rpt_advanced/management"), 1)
         self.assertNotIn(MANAGEMENT_PUBLISHER.removesuffix("-releases"), inventory)
         self.assertEqual(inputs.PUBLIC_RELEASES[MANAGEMENT], MANAGEMENT_PREFIX)
         inputs.check_management_publisher(inventory)
 
     def test_api_and_its_signed_providers_are_one_image_cohort(self):
         inventory = inputs.read_json(ROOT / "inputs/components.json")
-        for name in ("rpt-advanced-api", "rpt-advanced-api/librptadvstatus", "rpt-advanced-api/librptadvcontrollerapi"):
+        for name in ("rpt_advanced/api", "rpt_advanced/librptadvstatus", "rpt_advanced/librptadvcontrollerapi"):
             self.assertEqual(inventory.count("cpeter1207/" + name), 1)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "manifest.json"
@@ -1832,6 +1832,17 @@ class ImageInputs(unittest.TestCase):
         with patch.object(release, "api", return_value=rows):
             self.assertEqual(release.select_release(repo, "")["tag_name"], tags[0])
             self.assertEqual(release.select_release(repo + "/librptadvmedia", "")["tag_name"], tags[1])
+
+    def test_controller_release_selection_separates_the_appliance_and_api(self):
+        repo = "cpeter1207/rpt_advanced"
+        rows = [{"tag_name": tag, "published_at": date, "draft": False,
+                 "assets": [{"name": release.ASSET}]}
+                for tag, date in (("v0.1.0-alpha39", "2026-12-20"), ("api/v0.1.0-alpha3", "2026-12-21"))]
+        with patch.object(release, "api", return_value=rows):
+            self.assertEqual(release.select_release(repo, None)["tag_name"], "v0.1.0-alpha39")
+            self.assertEqual(release.select_release(repo + "/api", None)["tag_name"], "api/v0.1.0-alpha3")
+            with self.assertRaisesRegex(ValueError, "invalid service tag"):
+                release.select_release(repo, "api/v0.1.0-alpha3")
 
     def test_grouped_release_selection_keeps_components_independent(self):
         key = inputs.GROUPED[ASL_PUBLISHER]

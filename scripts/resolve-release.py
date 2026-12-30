@@ -99,7 +99,7 @@ def combine(partials):
             # This image runs the standalone controller, not the Asterisk host.
             if asterisk_package(name):
                 continue
-            if not (name in COHORT or name in PROVIDERS or (name == "rpt-advanced-doc" and repository == CONTROLLER_KEYS[name])
+            if not (name in COHORT or name in PROVIDERS
                     or name.startswith(("lib", "rptadv-")) and not name.endswith(("-dev", "-dbg", "-dbgsym"))):
                 continue
             require(name not in packages, f"{name} is published by multiple configured components")
