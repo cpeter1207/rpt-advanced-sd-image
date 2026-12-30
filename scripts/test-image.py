@@ -1839,6 +1839,15 @@ class ImageInputs(unittest.TestCase):
         self.assertEqual(selected["libsofia-sip-ua0"].split("/")[-1], "rpt_advanced-0.1.0-alpha36.tar.gz")
         self.assertFalse(any(inputs.asterisk_package(name) for name in selected))
 
+    def test_service_tag_remains_independent_of_a_newer_library_tag(self):
+        repo = "cpeter1207/rpt-advanced-media"
+        tags = ("v0.1.3", "librptadvmedia/v0.1.0-alpha3")
+        rows = [{"tag_name": tag, "published_at": date, "draft": False,
+                 "assets": [{"name": release.ASSET}]} for date, tag in enumerate(tags, 1)]
+        with patch.object(release, "api", return_value=rows):
+            self.assertEqual(release.select_release(repo, "")["tag_name"], tags[0])
+            self.assertEqual(release.select_release(repo + "/librptadvmedia", "")["tag_name"], tags[1])
+
     def test_grouped_release_selection_keeps_components_independent(self):
         key = inputs.GROUPED[ASL_PUBLISHER]
         group, unit = release.publisher_scope(key)

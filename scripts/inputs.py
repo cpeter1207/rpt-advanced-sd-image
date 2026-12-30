@@ -90,6 +90,18 @@ GROUPED.update({
 })
 
 
+API_LIBRARY_PUBLISHERS = {
+    "librptadvstatus1": "cpeter1207/librptadvstatus",
+    "librptadvcontrollerapi1": "cpeter1207/librptadvcontrollerapi",
+}
+for group, units in {
+    "media": ("librptadvmedia", "librptadvmorse", "librptadvtone"),
+    "api": ("librptadvcontrollerapi", "librptadvstatus"),
+    "hardware": ("rptadv-gpio-adapter", "rpt-advanced-gpiod-adapter", "rpt-advanced-hwmon-adapter", "rptadv-hamlib-adapter", "rptadv-portaudio-alsa-adapter", "librptadvsignaling"),
+}.items():
+    GROUPED.update({f"cpeter1207/{unit}": f"cpeter1207/rpt-advanced-{group}/{unit}" for unit in units})
+
+
 def release_prefix(key):
     owner, repo, *unit = key.split("/")
     prefix = f"https://github.com/{owner}/{repo}/releases/download/"
@@ -319,7 +331,7 @@ def validate_release_manifest(path, *, component=None):
         if name in PUBLIC_RELEASES:
             prefix = PUBLIC_RELEASES[name]
             require(prefix, f"{name} has no approved public release publisher")
-            publisher = EXTERNAL_PUBLISHERS.get(name)
+            publisher = EXTERNAL_PUBLISHERS.get(name) or API_LIBRARY_PUBLISHERS.get(name)
             if publisher in GROUPED and item["url"].startswith(release_prefix(GROUPED[publisher])):
                 prefix = release_prefix(GROUPED[publisher])
             if name == CATALOG and item["url"].startswith(prefix + "en-us%2F"):
