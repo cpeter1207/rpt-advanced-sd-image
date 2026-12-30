@@ -1812,7 +1812,7 @@ class ImageInputs(unittest.TestCase):
             "rpt-advanced-phone-gateway": ["rpt-advanced-phone-gateway"],
             "rpt-advanced-webrtc-gateway": ["rpt-advanced-webrtc-gateway"],
             "rptadv-sip-adapter": ["librptadv-sip-adapter2"],
-            "rpt-advanced-lang-en-us": ["rpt-advanced-lang-en-us"],
+            "rpt-advanced-language-packs": ["rpt-advanced-lang-en-us"],
             "rpt-advanced-media": ["rpt-advanced-media", "librptadv-audio-crosspoint1"],
             "librptadvmedia": ["librptadvmedia1"],
         }
