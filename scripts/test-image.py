@@ -1819,7 +1819,7 @@ class ImageInputs(unittest.TestCase):
         partials = []
         for name, packages in publishers.items():
             repo = "cpeter1207/" + name
-            partials.append((repo, {"packages": [{"package": p} for p in packages + [packages[0] + "-dbgsym"]],
+            partials.append((inputs.GROUPED.get(repo, repo), {"packages": [{"package": p} for p in packages + [packages[0] + "-dbgsym"]],
                                     "sources": {repo: {"url": repo}}}))
         inventory = inputs.read_json(ROOT / "inputs/components.json")
         for repo, _ in partials:
@@ -1832,6 +1832,20 @@ class ImageInputs(unittest.TestCase):
             self.assertNotIn(packages[0] + "-dbgsym", selected)
         self.assertEqual(selected["libsofia-sip-ua0"].split("/")[-1], "rpt_advanced-0.1.0-alpha36.tar.gz")
         self.assertFalse(any(inputs.asterisk_package(name) for name in selected))
+
+    def test_grouped_release_selection_keeps_components_independent(self):
+        key = inputs.GROUPED[ASL_PUBLISHER]
+        group, unit = release.publisher_scope(key)
+        rows = [
+            {"tag_name": tag, "published_at": date, "draft": False,
+             "assets": [{"name": release.ASSET}]}
+            for tag, date in (("asl/v0.1.0-alpha7", "2026-12-23"), ("phone/v0.1.0-alpha3", "2026-12-24"))
+        ]
+        with patch.object(release, "api", return_value=rows) as api:
+            self.assertEqual(release.select_release(key, None)["tag_name"], unit + "/v0.1.0-alpha7")
+            api.assert_called_once_with("/repos/" + group + "/releases?per_page=100")
+            with self.assertRaisesRegex(ValueError, "scoped"):
+                release.select_release(key, rows[1]["tag_name"])
 
     def test_standalone_image_excludes_the_optional_asterisk_adapter(self):
         controller = "cpeter1207/rpt_advanced"

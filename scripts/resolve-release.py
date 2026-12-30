@@ -13,6 +13,7 @@ from tempfile import TemporaryDirectory
 
 from inputs import (
     COHORT,
+    GROUPED,
     CROSSPOINT,
     EXTERNAL_PACKAGES,
     EXTERNAL_PUBLISHERS,
@@ -51,22 +52,30 @@ def manifest_asset(release):
     return next((asset for asset in release["assets"] if asset["name"] == ASSET), None)
 
 
-def select_release(repository, tag):
+def publisher_scope(key):
+    owner, name, *unit = key.split("/")
+    return f"{owner}/{name}", unit[0] if unit else ("en-us" if key == CATALOG_PUBLISHER else "")
+
+
+def select_release(key, tag):
+    repository, scope = publisher_scope(key)
+    version = r"v1\.[0-9]+\.[0-9]+" if repository == CATALOG_PUBLISHER else r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9.]+)?"
+    scoped_tag = re.escape(scope) + "/" + version
     if tag:
-        if repository == CATALOG_PUBLISHER:
-            require(re.fullmatch(r"en-us/v1\.[0-9]+\.[0-9]+", tag), "invalid English catalog tag")
+        if scope:
+            require(re.fullmatch(scoped_tag, tag), "invalid scoped component tag")
         release = api(f"/repos/{repository}/releases/tags/{urllib.parse.quote(tag, safe='')}")
         require(not release["draft"], f"the requested release is a draft: {repository}")
         return release
     releases = api(f"/repos/{repository}/releases?per_page=100")
-    if repository == CATALOG_PUBLISHER:
+    if scope:
         page = 1
         batch = releases
         while len(batch) == 100:
             page += 1
             batch = api(f"/repos/{repository}/releases?per_page=100&page={page}")
             releases = releases + batch
-        releases = [row for row in releases if re.fullmatch(r"en-us/v1\.[0-9]+\.[0-9]+", row["tag_name"])]
+        releases = [row for row in releases if re.fullmatch(scoped_tag, row["tag_name"])]
     published = [
         release for release in releases
         if not release["draft"] and release["published_at"] and manifest_asset(release)
@@ -80,7 +89,7 @@ def combine(partials):
     sources = {}
     for repository, partial in partials:
         source = repository.lower().replace("/", ".")
-        sources[source] = partial["sources"][repository]
+        sources[source] = partial["sources"][publisher_scope(repository)[0]]
         for item in partial["packages"]:
             name = item["package"]
             # This image runs the standalone controller, not the Asterisk host.
@@ -107,11 +116,17 @@ def combine(partials):
 def resolve(repositories, requested):
     check_management_publisher(repositories)
     requested_repo = requested.get("repository")
+    if requested_repo in {publisher_scope(key)[0] for key in GROUPED.values()}:
+        requested_repo += "/" + str(requested.get("tag", "")).split("/")[0]
+    external_keys = {name: GROUPED.get(repo, repo) if GROUPED.get(repo) in repositories else repo
+                     for name, repo in EXTERNAL_PUBLISHERS.items()}
     if requested:
         require(set(requested) == {"repository", "tag", "release_manifest", "manifest_sha256"}, "invalid release event")
         require(requested_repo in repositories, "component is outside the image inventory")
         require(requested["release_manifest"] == ASSET and sha_ok(requested["manifest_sha256"]), "invalid manifest pin")
         tag_pattern = r"en-us/v1\.[0-9]+\.[0-9]+" if requested_repo == CATALOG_PUBLISHER else r"v?[0-9][a-zA-Z0-9.+_~-]*"
+        if requested_repo in GROUPED.values():
+            tag_pattern = re.escape(publisher_scope(requested_repo)[1]) + "/" + tag_pattern
         require(re.fullmatch(tag_pattern, requested["tag"]), "invalid release tag")
 
     with TemporaryDirectory() as directory:
@@ -122,7 +137,7 @@ def resolve(repositories, requested):
         floors = {}
         active = set()
         for repository in sorted(repositories, key=lambda repo: repo != CONTROLLER):
-            if repository in EXTERNAL_REPOS and repository not in active:
+            if repository in external_keys.values() and repository not in active:
                 require(repository != requested_repo, "component is inactive for this controller")
                 continue
             required_tag = requested["tag"] if repository == requested_repo else None
@@ -136,12 +151,13 @@ def resolve(repositories, requested):
                 claimed = requested["manifest_sha256"]
             require(sha_ok(claimed), f"missing release-manifest digest for {repository}")
             tag = release["tag_name"]
-            approved_prefix = f"https://github.com/{repository}/releases/download/{urllib.parse.quote(tag, safe='')}/"
+            publisher, _ = publisher_scope(repository)
+            approved_prefix = f"https://github.com/{publisher}/releases/download/{urllib.parse.quote(tag, safe='')}/"
             url = asset["browser_download_url"]
             require(url.startswith(approved_prefix), f"unexpected release URL: {repository}")
             path = Path(directory) / f"{asset['id']}.json"
             fetch_verified(url, claimed, path)
-            partial = validate_release_manifest(path, component=(repository, tag))
+            partial = validate_release_manifest(path, component=(publisher, tag))
             if repository == CONTROLLER:
                 packages = {p["package"]: p for p in partial["packages"]}
                 for owner in OWNERS:
@@ -152,7 +168,7 @@ def resolve(repositories, requested):
                     external.update(required_providers(owner, binary, floors=floors))
                 if MEDIA in external:
                     external.update({CROSSPOINT, FACADE})
-                active = {EXTERNAL_PUBLISHERS[name] for name in external}
+                active = {external_keys[name] for name in external}
                 require(active.issubset(repositories), "missing provider publisher")
             partials.append((repository, partial))
             cohort[repository] = {"tag": tag, "manifest_sha256": claimed,
@@ -172,7 +188,7 @@ def main():
     args = parser.parse_args()
     repositories = read_json(ROOT / "inputs/components.json")
     require(isinstance(repositories, list) and all(
-        re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo) for repo in repositories
+        (repo in GROUPED.values() or re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo)) for repo in repositories
     ), "invalid component inventory")
     event = read_json(args.event) if args.event else {}
     manifest, cohort = resolve(repositories, event.get("client_payload", {}))

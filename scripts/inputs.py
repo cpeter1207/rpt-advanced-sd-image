@@ -75,6 +75,23 @@ COHORT = {
     "rpt-advanced-defaults": "all",
     "rpt-advanced-watchdog": "all",
 }
+DSP_COMPONENTS = {
+    "librptadvctcss", "librptadvdcs", "librptadvdtmf", "librptadvsquelch",
+    "rptadv-ffmpeg-adapter", "rptadv-samplerate-adapter", "rptadv-rnnoise-adapter",
+}
+GROUPED = {f"cpeter1207/{unit}": f"cpeter1207/rpt-advanced-DSP/{unit}" for unit in DSP_COMPONENTS}
+GROUPED.update({
+    f"cpeter1207/rpt-advanced-{unit}-gateway": f"cpeter1207/rpt-advanced-network-services/{unit}"
+    for unit in ("asl", "echolink", "phone", "webrtc")
+})
+
+
+def release_prefix(key):
+    owner, repo, *unit = key.split("/")
+    prefix = f"https://github.com/{owner}/{repo}/releases/download/"
+    return prefix + (unit[0] + "%2F" if unit else "")
+
+
 PUBLIC_RELEASES = {
     **{name: f"https://github.com/cpeter1207/{repo}/releases/download/"
        for name, (repo, _) in PROVIDERS.items()},
@@ -298,13 +315,18 @@ def validate_release_manifest(path, *, component=None):
         if name in PUBLIC_RELEASES:
             prefix = PUBLIC_RELEASES[name]
             require(prefix, f"{name} has no approved public release publisher")
+            publisher = EXTERNAL_PUBLISHERS.get(name)
+            if publisher in GROUPED and item["url"].startswith(release_prefix(GROUPED[publisher])):
+                prefix = release_prefix(GROUPED[publisher])
+            if name == CATALOG and item["url"].startswith(prefix + "en-us%2F"):
+                prefix += "en-us%2F"
             require(item["url"].startswith(prefix),
                     f"{name} must come from its public release repository")
         if name in (MANAGEMENT, API) or name in PROVIDERS:
             source = sources[item["source"]]["url"]
             base = item["url"].rsplit("/", 1)[0]
             require(re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9.]+)?",
-                                 base.removeprefix(PUBLIC_RELEASES[name])) and
+                                 base.removeprefix(prefix)) and
                     source.rsplit("/", 1)[0] == base and
                     re.fullmatch(r"[a-zA-Z0-9+._~-]+\.tar\.(?:gz|xz)", source.rsplit("/", 1)[1]),
                     f"{name} source release must match the public package release")
