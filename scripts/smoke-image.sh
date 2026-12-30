@@ -45,6 +45,17 @@ loop=$(sudo losetup --find --show --partscan "$work/smoke.img")
 sudo udevadm settle
 sudo mount "${loop}p2" "$root"
 sudo mount "${loop}p1" "$root/boot/firmware"
+# Check every overlay path, including the filesystem root, before first boot.
+(
+    cd "$repo/overlay"
+    find . -print0 | while IFS= read -r -d '' entry; do
+        if [[ $(sudo stat -c '%u:%g' -- "$root/$entry") != 0:0 ]]; then
+            echo "Unexpected image ownership: $entry" >&2
+            exit 1
+        fi
+    done
+)
+
 for filesystem in dev proc sys; do
     sudo mount --rbind "/$filesystem" "$root/$filesystem"
     sudo mount --make-rslave "$root/$filesystem"
@@ -168,6 +179,46 @@ done
 
 stage='verify controller, services, timers, and firewall'
 "${remote[@]}" 'sh -seu' >"$logs/smoke-services.log" <<'SH'
+    if ! sudo test -f /var/lib/rpt-advanced/image-activated; then
+        # Restrict public diagnostics to systemd result fields and known labels.
+        for unit in rpt-advanced.service rpt-advanced-api.service \
+            rpt-advanced-image-activate.service rpt-advanced-image-provision.service \
+            rpt-advanced-media.service rpt-advanced-speech.service; do
+            echo "Boot status for $unit" >&2
+            systemctl show "$unit" -p ActiveState -p SubState -p Result -p NRestarts \
+                -p ExecMainCode -p ExecMainStatus >&2 || :
+        done
+        for path in /run/rpt-advanced-control /run/rpt-advanced-control/api.sock \
+            /run/rpt-advanced-media /run/rpt-advanced-speech /var/lib/rpt-advanced; do
+            if sudo test -e "$path"; then
+                sudo stat -c '%n %a %u:%g' "$path" >&2 || :
+            else
+                echo "Missing service path $path" >&2
+            fi
+        done
+        sudo journalctl -b -u rpt-advanced.service -u rpt-advanced-image-activate.service \
+            -u rpt-advanced-media.service -u rpt-advanced-speech.service \
+            --no-pager -o cat 2>/dev/null | LC_ALL=C awk '
+            /standalone product startup failed/ { seen["product startup"]++ }
+            /standalone product shutdown failed/ { seen["product shutdown"]++ }
+            /cannot load required provider/ { seen["load provider"]++ }
+            /cannot initialize required provider/ { seen["initialize provider"]++ }
+            /required provider .* (has (no|an incompatible|an incomplete))/ { seen["provider interface"]++ }
+            /cannot open shared object file/ { seen["shared object"]++ }
+            /ervice provisioning|configuration invalid|invalid configuration/ { seen["configuration"]++ }
+            /Permission denied|permission denied/ { seen["permission denied"]++ }
+            /No such file or directory/ { seen["missing path"]++ }
+            /Connection refused/ { seen["connection refused"]++ }
+            /[Tt]imed out|[Tt]imeout/ { seen["timeout"]++ }
+            /[Pp]anicked at/ { seen["panic"]++ }
+            /[Ss]peech/ { seen["speech"]++ }
+            /[Mm]edia/ { seen["media"]++ }
+            /[Cc]atalog/ { seen["catalog"]++ }
+            /[Rr]ead-only file system/ { seen["read-only path"]++ }
+            /^rpt-advanced: / { seen["controller diagnostic"]++ }
+            END { for (kind in seen) print "Boot category", kind, seen[kind] }
+        ' >&2 || :
+    fi
     sudo test -f /var/lib/rpt-advanced/image-activated
     sudo test -f /etc/rpt-advanced-management/enabled
     sudo test -f /etc/rpt-advanced-management/station-probe
