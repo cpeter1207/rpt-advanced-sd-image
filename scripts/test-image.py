@@ -1404,6 +1404,7 @@ class ImageInputs(unittest.TestCase):
             (MANAGEMENT, "arm64", MANAGEMENT_PUBLISHER.split("/")[1]),
             ("rpt-advanced-console", architecture, console),
             ("rpt-advanced-defaults", "all", "rpt-advanced-defaults"),
+            ("rpt-advanced-doc", "all", "rpt-advanced-doc"),
             ("rpt-advanced-watchdog", "all", "rpt-advanced-watchdog"),
         ):
             rows.append({
@@ -1424,6 +1425,16 @@ class ImageInputs(unittest.TestCase):
                            "sha256": "c" * 64},
             "release": {"url": "https://example.invalid/source.tar.gz", "sha256": "b" * 64}
         }}
+
+    def test_new_images_require_docs_and_previous_migration_manifests_remain_valid(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "packages.json"
+            previous = self.manifest()
+            previous["packages"] = [p for p in previous["packages"] if p["package"] != "rpt-advanced-doc"]
+            path.write_text(json.dumps(previous), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "missing required all package: rpt-advanced-doc"):
+                validate_release_manifest(path)
+            validate_release_manifest(path, migration=True)
 
     def test_requires_public_console_release_and_verifies_entire_cohort(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1885,7 +1896,7 @@ class ImageInputs(unittest.TestCase):
     def test_clean_install_checks_signed_pins_without_installed_project_packages(self):
         manifest = self.manifest()
         pins = [f"{p['package']}={p['version']}" for p in manifest["packages"]
-                if p["package"] in inputs.MINIMUM]
+                if p["package"] in inputs.MINIMUM or p["package"] == "rpt-advanced-doc"]
         with tempfile.TemporaryDirectory() as directory:
             status = Path(directory) / "status"
             base = "Package: base-files\nStatus: install ok installed\nVersion: 13\n\n"
@@ -1901,6 +1912,7 @@ class ImageInputs(unittest.TestCase):
                 self.assertIn("--no-remove", command)
                 self.assertIn("--no-install-recommends", command)
                 self.assertEqual(set(command[command.index("install") + 1:]), set(pins) | {"rpt-advanced-defaults"})
+                self.assertNotIn("rpt-advanced-doc", inputs.MINIMUM)
                 isolated = next(arg.split("=", 1)[1] for arg in command
                                 if arg.startswith("Dir::State::status="))
                 self.assertEqual(Path(isolated).read_text().strip(), base.strip())
@@ -1927,6 +1939,7 @@ class ImageInputs(unittest.TestCase):
         defaults = "cpeter1207/rpt-advanced-defaults"
         watchdog = "cpeter1207/rpt-advanced-watchdog"
         pins = {controller: "v0.1.0", console: "v0.2.0", defaults: "v1.0.0", watchdog: "v0.1.0-alpha1"}
+        pins["cpeter1207/rpt-advanced-doc"] = "v1.0.0"
         pins.update({MANAGEMENT_PUBLISHER: "v0.1.0-alpha4", "cpeter1207/librptadvschedule": "v0.1.0-alpha3",
                      "cpeter1207/librptadvstatus": "v0.1.0-alpha1",
                      "cpeter1207/librptadvcontrollerapi": "v0.1.0-alpha2",
@@ -1991,6 +2004,7 @@ class ImageInputs(unittest.TestCase):
             self.assertEqual(set(packages["sources"]), {
                 "cpeter1207.rpt_advanced", "cpeter1207.rpt-advanced-web-console",
                 "cpeter1207.rpt-advanced-defaults", "cpeter1207.rpt-advanced-watchdog",
+                "cpeter1207.rpt-advanced-doc",
                 "cpeter1207.rpt-advanced-management-releases", "cpeter1207.librptadvschedule",
                 "cpeter1207.rpt-advanced-api", "cpeter1207.librptadvstatus", "cpeter1207.librptadvcontrollerapi",
             })
