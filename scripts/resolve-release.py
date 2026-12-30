@@ -154,7 +154,8 @@ def resolve(repositories, requested):
             publisher, _ = publisher_scope(repository)
             approved_prefix = f"https://github.com/{publisher}/releases/download/{urllib.parse.quote(tag, safe='')}/"
             url = asset["browser_download_url"]
-            require(url.startswith(approved_prefix), f"unexpected release URL: {repository}")
+            require(url in {approved_prefix + ASSET, approved_prefix.replace("%2F", "/") + ASSET},
+                    f"unexpected release URL: {repository}")
             path = Path(directory) / f"{asset['id']}.json"
             fetch_verified(url, claimed, path)
             partial = validate_release_manifest(path, component=(publisher, tag))
