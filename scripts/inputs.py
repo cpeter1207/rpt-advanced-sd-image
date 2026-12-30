@@ -38,7 +38,7 @@ MEDIA_UNITS = ("rpt-advanced-media.service", "rpt-advanced-speech.service")
 MEDIA_DEPENDS = {FACADE, RING, "librptadv-file-adapter2", "librptadv-speech-adapter2",
                  "ffmpeg", "libopus0", "libsystemd0"}
 PRODUCT_PACKAGES = {
-    CATALOG: (CATALOG, "1.0.0-1"),
+    CATALOG: ("rpt-advanced-language-packs", "1.0.0-1"),
     FACADE: ("librptadvmedia", "0.1.0~alpha2-1"),
 }
 # The first worker version is selected from an authenticated release, never guessed here.

@@ -32,6 +32,7 @@ from inputs import (
 )
 
 ASSET = "release-manifest.json"
+CATALOG_PUBLISHER = "cpeter1207/rpt-advanced-language-packs"
 ROOT = Path(__file__).resolve().parents[1]
 CONTROLLER = "cpeter1207/rpt_advanced"
 EXTERNAL_REPOS = set(EXTERNAL_PUBLISHERS.values())
@@ -52,10 +53,20 @@ def manifest_asset(release):
 
 def select_release(repository, tag):
     if tag:
+        if repository == CATALOG_PUBLISHER:
+            require(re.fullmatch(r"en-us/v1\.[0-9]+\.[0-9]+", tag), "invalid English catalog tag")
         release = api(f"/repos/{repository}/releases/tags/{urllib.parse.quote(tag, safe='')}")
         require(not release["draft"], f"the requested release is a draft: {repository}")
         return release
     releases = api(f"/repos/{repository}/releases?per_page=100")
+    if repository == CATALOG_PUBLISHER:
+        page = 1
+        batch = releases
+        while len(batch) == 100:
+            page += 1
+            batch = api(f"/repos/{repository}/releases?per_page=100&page={page}")
+            releases = releases + batch
+        releases = [row for row in releases if re.fullmatch(r"en-us/v1\.[0-9]+\.[0-9]+", row["tag_name"])]
     published = [
         release for release in releases
         if not release["draft"] and release["published_at"] and manifest_asset(release)
@@ -100,7 +111,8 @@ def resolve(repositories, requested):
         require(set(requested) == {"repository", "tag", "release_manifest", "manifest_sha256"}, "invalid release event")
         require(requested_repo in repositories, "component is outside the image inventory")
         require(requested["release_manifest"] == ASSET and sha_ok(requested["manifest_sha256"]), "invalid manifest pin")
-        require(re.fullmatch(r"v?[0-9][a-zA-Z0-9.+_~-]*", requested["tag"]), "invalid release tag")
+        tag_pattern = r"en-us/v1\.[0-9]+\.[0-9]+" if requested_repo == CATALOG_PUBLISHER else r"v?[0-9][a-zA-Z0-9.+_~-]*"
+        require(re.fullmatch(tag_pattern, requested["tag"]), "invalid release tag")
 
     with TemporaryDirectory() as directory:
         partials = []
