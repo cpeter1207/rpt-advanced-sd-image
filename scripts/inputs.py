@@ -97,9 +97,18 @@ API_LIBRARY_PUBLISHERS = {
 for group, units in {
     "media": ("librptadvmedia", "librptadvmorse", "librptadvtone"),
     "api": ("librptadvcontrollerapi", "librptadvstatus"),
-    "hardware": ("rptadv-gpio-adapter", "rpt-advanced-gpiod-adapter", "rpt-advanced-hwmon-adapter", "rptadv-hamlib-adapter", "rptadv-portaudio-alsa-adapter", "librptadvsignaling"),
+    "hardware": ("rptadv-gpio-adapter", "rpt-advanced-gpiod-adapter", "rpt-advanced-hwmon-adapter", "rptadv-hamlib-adapter", "rptadv-portaudio-alsa-adapter", "librptadvsignaling", "librptadvradio", "librptadvremote"),
 }.items():
     GROUPED.update({f"cpeter1207/{unit}": f"cpeter1207/rpt-advanced-{group}/{unit}" for unit in units})
+
+CONTROLLER_COMPONENTS = {
+    API: "api", MANAGEMENT: "management", "rpt-advanced-console": "web-console",
+    "rpt-advanced-watchdog": "watchdog", "rpt-advanced-defaults": "rpt-advanced-defaults",
+    "rpt-advanced-doc": "rpt-advanced-doc", RING: "rate_adjusting_pcm_ring",
+    "librptadvschedule1": "librptadvschedule", "librptadvtemplate1": "librptadvtemplate",
+    "librptadvstatus1": "librptadvstatus", "librptadvcontrollerapi1": "librptadvcontrollerapi",
+}
+CONTROLLER_KEYS = {name: f"cpeter1207/rpt_advanced/{unit}" for name, unit in CONTROLLER_COMPONENTS.items()}
 
 
 def release_prefix(key):
@@ -152,7 +161,8 @@ def sha_ok(value):
 
 def check_management_publisher(repositories):
     prefix = PUBLIC_RELEASES[MANAGEMENT]
-    require(prefix in {f"https://github.com/{repo}/releases/download/" for repo in repositories},
+    require(CONTROLLER_KEYS[MANAGEMENT] in repositories or
+            prefix in {f"https://github.com/{repo}/releases/download/" for repo in repositories},
             "management public release publisher has not been approved")
 
 
@@ -334,6 +344,8 @@ def validate_release_manifest(path, *, component=None):
             publisher = EXTERNAL_PUBLISHERS.get(name) or API_LIBRARY_PUBLISHERS.get(name)
             if publisher in GROUPED and item["url"].startswith(release_prefix(GROUPED[publisher])):
                 prefix = release_prefix(GROUPED[publisher])
+            if name in CONTROLLER_KEYS and item["url"].startswith(release_prefix(CONTROLLER_KEYS[name])):
+                prefix = release_prefix(CONTROLLER_KEYS[name])
             if name == CATALOG and item["url"].startswith(prefix + "en-us%2F"):
                 prefix += "en-us%2F"
             require(item["url"].startswith(prefix),

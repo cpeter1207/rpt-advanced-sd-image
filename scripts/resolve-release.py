@@ -14,6 +14,7 @@ from tempfile import TemporaryDirectory
 from inputs import (
     COHORT,
     GROUPED,
+    CONTROLLER_KEYS,
     CROSSPOINT,
     EXTERNAL_PACKAGES,
     EXTERNAL_PUBLISHERS,
@@ -61,7 +62,7 @@ def select_release(key, tag):
     repository, scope = publisher_scope(key)
     version = r"v1\.[0-9]+\.[0-9]+" if repository == CATALOG_PUBLISHER else r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9.]+)?"
     scoped_tag = re.escape(scope) + "/" + version
-    mixed = repository in {"cpeter1207/rpt-advanced-media", "cpeter1207/rpt-advanced-api"}
+    mixed = repository in {CONTROLLER, "cpeter1207/rpt-advanced-media", "cpeter1207/rpt-advanced-api"}
     if tag:
         if mixed and not scope:
             require(re.fullmatch(version, tag), "invalid service tag")
@@ -98,7 +99,7 @@ def combine(partials):
             # This image runs the standalone controller, not the Asterisk host.
             if asterisk_package(name):
                 continue
-            if not (name in COHORT or name in PROVIDERS
+            if not (name in COHORT or name in PROVIDERS or (name == "rpt-advanced-doc" and repository == CONTROLLER_KEYS[name])
                     or name.startswith(("lib", "rptadv-")) and not name.endswith(("-dev", "-dbg", "-dbgsym"))):
                 continue
             require(name not in packages, f"{name} is published by multiple configured components")
@@ -119,7 +120,8 @@ def combine(partials):
 def resolve(repositories, requested):
     check_management_publisher(repositories)
     requested_repo = requested.get("repository")
-    if "/" in str(requested.get("tag", "")) and requested_repo in {publisher_scope(key)[0] for key in GROUPED.values()}:
+    grouped_keys = set(GROUPED.values()) | set(CONTROLLER_KEYS.values())
+    if "/" in str(requested.get("tag", "")) and requested_repo in {publisher_scope(key)[0] for key in grouped_keys}:
         requested_repo += "/" + str(requested.get("tag", "")).split("/")[0]
     external_keys = {name: GROUPED.get(repo, repo) if GROUPED.get(repo) in repositories else repo
                      for name, repo in EXTERNAL_PUBLISHERS.items()}
@@ -128,7 +130,7 @@ def resolve(repositories, requested):
         require(requested_repo in repositories, "component is outside the image inventory")
         require(requested["release_manifest"] == ASSET and sha_ok(requested["manifest_sha256"]), "invalid manifest pin")
         tag_pattern = r"en-us/v1\.[0-9]+\.[0-9]+" if requested_repo == CATALOG_PUBLISHER else r"v?[0-9][a-zA-Z0-9.+_~-]*"
-        if requested_repo in GROUPED.values():
+        if requested_repo in grouped_keys:
             tag_pattern = re.escape(publisher_scope(requested_repo)[1]) + "/" + tag_pattern
         require(re.fullmatch(tag_pattern, requested["tag"]), "invalid release tag")
 
