@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+[Unit]
+Description=Prepare the RPT Advanced controller API socket directory
+After=systemd-tmpfiles-setup.service rpt-advanced-image-provision.service
+Before=rpt-advanced.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Match rpt-advanced-api.conf after both package accounts have been created.
+ExecStart=/usr/bin/install -d -m 2750 -o rpt-advanced -g rpt-advanced-api /run/rpt-advanced-control

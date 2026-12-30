@@ -95,7 +95,8 @@ in_image sh -eu <<'SH'
     done
 SH
 
-sudo cp -a -- "$repo/overlay/." "$target/"
+# The unprivileged checkout owner must never own /, /etc or boot services.
+sudo cp -a --no-preserve=ownership -- "$repo/overlay/." "$target/"
 sudo install -o root -g root -m 0644 "$repo/inputs/watchdog.json" \
     "$target/etc/rpt-advanced-watchdog/watchdog.json"
 sudo install -D -o root -g root -m 0644 "$repo/inputs/watchdog-image-order.conf" \

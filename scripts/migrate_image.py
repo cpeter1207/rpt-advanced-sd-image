@@ -582,8 +582,11 @@ def migrate(manifest):
         image.install_keys(None)
     image.worker_credentials()
     image.controller_credentials(sorted(checkpoint["keys"]))
-    for unit in ("rpt-advanced", "rpt-advanced-api"):
-        ordering = Path(f"{unit}.service.d/image-order.conf")
+    for ordering in (
+        Path("rpt-advanced-image-control.service"),
+        Path("rpt-advanced.service.d/image-order.conf"),
+        Path("rpt-advanced-api.service.d/image-order.conf"),
+    ):
         image.write(
             image.SYSTEMD / ordering,
             (ROOT / "overlay/etc/systemd/system" / ordering).read_bytes(),
