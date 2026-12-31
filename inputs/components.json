@@ -23,6 +23,8 @@
   "cpeter1207/rptadv-codec-adapters",
   "cpeter1207/rpt-advanced-DSP/rptadv-ffmpeg-adapter",
   "cpeter1207/rpt-advanced-hardware/rptadv-gpio-adapter",
+  "cpeter1207/rpt-advanced-hardware/rpt-advanced-gpiod-adapter",
+  "cpeter1207/rpt-advanced-hardware/rpt-advanced-hwmon-adapter",
   "cpeter1207/rpt-advanced-hardware/rptadv-hamlib-adapter",
   "cpeter1207/rpt-advanced-hardware/rptadv-portaudio-alsa-adapter",
   "cpeter1207/rpt-advanced-DSP/rptadv-rnnoise-adapter",
