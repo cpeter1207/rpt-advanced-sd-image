@@ -236,7 +236,7 @@ missing packages and Asterisk dependencies. The installed package database
 stays unchanged. The upgrade and migration simulations check the package
 versions APT selects and reject Asterisk dependencies before installation.
 
-The [management](https://github.com/cpeter1207/rpt-advanced-management-releases/releases) and [API](https://github.com/cpeter1207/rpt-advanced-api/releases) packages each require the corresponding source archive from the same tagged release. The image build verifies both downloads for each package against its release manifest.
+The management and API packages each require a source archive from the matching component tag in the [controller releases](https://github.com/cpeter1207/rpt_advanced/releases). Select the `management/v…` or `api/v…` tag for the version recorded in the image cohort. The image build verifies each package and its source archive against that release manifest.
 
 Start image builds manually from the Raspberry Pi SD image workflow in GitHub Actions. Select **Publish** to release the verified image and update the download page. Pull requests run the input and script checks.
 
