@@ -255,10 +255,11 @@ def configure_console(host):
     }
     toml = "".join(f"{key} = {json.dumps(value)}\n" for key, value in config.items())
     write(CONFIG / "oauth2-proxy.cfg", toml, 0o640, "rpt-advanced-oauth")
-    hosts = Path("/etc/hosts")
-    content = hosts.read_text(encoding="utf-8")
-    if host not in content.split():
-        write(hosts, content.rstrip() + f"\n127.0.0.1 {host}\n", 0o644)
+    # Cloud-init rebuilds /etc/hosts from this template on subsequent boots.
+    for hosts in (Path("/etc/cloud/templates/hosts.debian.tmpl"), Path("/etc/hosts")):
+        content = hosts.read_text(encoding="utf-8")
+        if host not in content.split():
+            write(hosts, content.rstrip() + f"\n127.0.0.1 {host}\n", 0o644)
     template = Path("/usr/local/share/rpt-advanced-image/https.conf").read_text(encoding="utf-8")
     write(Path("/etc/nginx/sites-enabled/rpt-advanced.conf"), template.replace("@BROWSER_HOST@", host), 0o644)
     run("nginx", "-t")
