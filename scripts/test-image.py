@@ -1225,6 +1225,14 @@ class ImagerCatalog(unittest.TestCase):
 
 
 class ImageInputs(unittest.TestCase):
+    def test_resolver_accepts_actual_grouped_inventory(self):
+        inventory = inputs.read_json(ROOT / "inputs/components.json")
+        release.check_inventory(inventory)
+        for unit in ("rpt-advanced-jitter-adapter", "rpt-advanced-resolver-adapter"):
+            self.assertIn(inputs.GROUPED["cpeter1207/" + unit], inventory)
+        with self.assertRaisesRegex(ValueError, "invalid component inventory"):
+            release.check_inventory(inventory + ["cpeter1207/rpt_advanced/unknown"])
+
     def test_inventory_uses_the_public_management_release_repository(self):
         inventory = inputs.read_json(ROOT / "inputs/components.json")
         self.assertEqual(inventory.count("cpeter1207/rpt_advanced/management"), 1)

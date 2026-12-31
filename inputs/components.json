@@ -9,6 +9,8 @@
   "cpeter1207/rpt-advanced-network-services/phone",
   "cpeter1207/rpt-advanced-network-services/webrtc",
   "cpeter1207/rpt-advanced-network-services/rptadv-sip-adapter",
+  "cpeter1207/rpt-advanced-network-services/rpt-advanced-jitter-adapter",
+  "cpeter1207/rpt-advanced-network-services/rpt-advanced-resolver-adapter",
   "cpeter1207/rpt-advanced-language-packs",
   "cpeter1207/rpt-advanced-media/librptadvmedia",
   "cpeter1207/rpt-advanced-media",

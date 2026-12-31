@@ -38,6 +38,7 @@ CATALOG_PUBLISHER = "cpeter1207/rpt-advanced-language-packs"
 ROOT = Path(__file__).resolve().parents[1]
 CONTROLLER = "cpeter1207/rpt_advanced"
 EXTERNAL_REPOS = set(EXTERNAL_PUBLISHERS.values())
+GROUPED_KEYS = set(GROUPED.values()) | set(CONTROLLER_KEYS.values())
 
 
 def api(path):
@@ -120,8 +121,7 @@ def combine(partials):
 def resolve(repositories, requested):
     check_management_publisher(repositories)
     requested_repo = requested.get("repository")
-    grouped_keys = set(GROUPED.values()) | set(CONTROLLER_KEYS.values())
-    if "/" in str(requested.get("tag", "")) and requested_repo in {publisher_scope(key)[0] for key in grouped_keys}:
+    if "/" in str(requested.get("tag", "")) and requested_repo in {publisher_scope(key)[0] for key in GROUPED_KEYS}:
         requested_repo += "/" + str(requested.get("tag", "")).split("/")[0]
     external_keys = {name: GROUPED.get(repo, repo) if GROUPED.get(repo) in repositories else repo
                      for name, repo in EXTERNAL_PUBLISHERS.items()}
@@ -130,7 +130,7 @@ def resolve(repositories, requested):
         require(requested_repo in repositories, "component is outside the image inventory")
         require(requested["release_manifest"] == ASSET and sha_ok(requested["manifest_sha256"]), "invalid manifest pin")
         tag_pattern = r"en-us/v1\.[0-9]+\.[0-9]+" if requested_repo == CATALOG_PUBLISHER else r"v?[0-9][a-zA-Z0-9.+_~-]*"
-        if requested_repo in grouped_keys:
+        if requested_repo in GROUPED_KEYS:
             tag_pattern = re.escape(publisher_scope(requested_repo)[1]) + "/" + tag_pattern
         require(re.fullmatch(tag_pattern, requested["tag"]), "invalid release tag")
 
@@ -186,6 +186,12 @@ def resolve(repositories, requested):
     return combined, cohort
 
 
+def check_inventory(repositories):
+    require(isinstance(repositories, list) and all(
+        (repo in GROUPED_KEYS or re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo)) for repo in repositories
+    ), "invalid component inventory")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--event", type=Path)
@@ -193,9 +199,7 @@ def main():
     parser.add_argument("--cohort", type=Path, required=True)
     args = parser.parse_args()
     repositories = read_json(ROOT / "inputs/components.json")
-    require(isinstance(repositories, list) and all(
-        (repo in GROUPED.values() or re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo)) for repo in repositories
-    ), "invalid component inventory")
+    check_inventory(repositories)
     event = read_json(args.event) if args.event else {}
     manifest, cohort = resolve(repositories, event.get("client_payload", {}))
     for path, value in ((args.output, manifest), (args.cohort, cohort)):
