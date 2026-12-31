@@ -73,6 +73,7 @@ COHORT = {
     "librptadvschedule1": "arm64",
     "rpt-advanced-console": "all",
     "rpt-advanced-defaults": "all",
+    "rpt-advanced-doc": "all",
     "rpt-advanced-watchdog": "all",
 }
 DSP_COMPONENTS = {
@@ -82,7 +83,8 @@ DSP_COMPONENTS = {
 GROUPED = {f"cpeter1207/{unit}": f"cpeter1207/rpt-advanced-DSP/{unit}" for unit in DSP_COMPONENTS}
 GROUPED.update({
     f"cpeter1207/{unit}": f"cpeter1207/rpt-advanced-network-services/{unit}"
-    for unit in ("librptadvecholink", "librptadviax2", "rptadv-sip-adapter")
+    for unit in ("librptadvecholink", "librptadviax2", "rptadv-sip-adapter",
+                 "rpt-advanced-jitter-adapter", "rpt-advanced-resolver-adapter")
 })
 GROUPED.update({
     f"cpeter1207/rpt-advanced-{unit}-gateway": f"cpeter1207/rpt-advanced-network-services/{unit}"
@@ -97,9 +99,18 @@ API_LIBRARY_PUBLISHERS = {
 for group, units in {
     "media": ("librptadvmedia", "librptadvmorse", "librptadvtone"),
     "api": ("librptadvcontrollerapi", "librptadvstatus"),
-    "hardware": ("rptadv-gpio-adapter", "rpt-advanced-gpiod-adapter", "rpt-advanced-hwmon-adapter", "rptadv-hamlib-adapter", "rptadv-portaudio-alsa-adapter", "librptadvsignaling"),
+    "hardware": ("rptadv-gpio-adapter", "rpt-advanced-gpiod-adapter", "rpt-advanced-hwmon-adapter", "rptadv-hamlib-adapter", "rptadv-portaudio-alsa-adapter", "librptadvsignaling", "librptadvradio", "librptadvremote"),
 }.items():
     GROUPED.update({f"cpeter1207/{unit}": f"cpeter1207/rpt-advanced-{group}/{unit}" for unit in units})
+
+CONTROLLER_COMPONENTS = {
+    API: "api", MANAGEMENT: "management", "rpt-advanced-console": "web-console",
+    "rpt-advanced-watchdog": "watchdog", "rpt-advanced-defaults": "rpt-advanced-defaults",
+    "rpt-advanced-doc": "rpt-advanced-doc", RING: "rate_adjusting_pcm_ring",
+    "librptadvschedule1": "librptadvschedule", "librptadvtemplate1": "librptadvtemplate",
+    "librptadvstatus1": "librptadvstatus", "librptadvcontrollerapi1": "librptadvcontrollerapi",
+}
+CONTROLLER_KEYS = {name: f"cpeter1207/rpt_advanced/{unit}" for name, unit in CONTROLLER_COMPONENTS.items()}
 
 
 def release_prefix(key):
@@ -117,6 +128,7 @@ PUBLIC_RELEASES = {
     MANAGEMENT: "https://github.com/cpeter1207/rpt-advanced-management-releases/releases/download/",
     "rpt-advanced-console": "https://github.com/cpeter1207/rpt-advanced-web-console/releases/download/",
     "rpt-advanced-defaults": "https://github.com/cpeter1207/rpt-advanced-defaults/releases/download/",
+    "rpt-advanced-doc": "https://github.com/cpeter1207/rpt-advanced-doc/releases/download/",
     "rpt-advanced-watchdog": "https://github.com/cpeter1207/rpt-advanced-watchdog/releases/download/",
 }
 APT_INDEX = "https://cpeter1207.github.io/USBRadioPlus trixie/main arm64 Packages"
@@ -152,7 +164,8 @@ def sha_ok(value):
 
 def check_management_publisher(repositories):
     prefix = PUBLIC_RELEASES[MANAGEMENT]
-    require(prefix in {f"https://github.com/{repo}/releases/download/" for repo in repositories},
+    require(CONTROLLER_KEYS[MANAGEMENT] in repositories or
+            prefix in {f"https://github.com/{repo}/releases/download/" for repo in repositories},
             "management public release publisher has not been approved")
 
 
@@ -275,7 +288,7 @@ def check_cohort(versions, minimum):
         require(versions[name] == versions["rpt-advanced"], f"{name} must match rpt-advanced")
 
 
-def validate_release_manifest(path, *, component=None):
+def validate_release_manifest(path, *, component=None, migration=False):
     manifest = read_json(path)
     members = {"packages", "sources"}
     if component:
@@ -334,6 +347,8 @@ def validate_release_manifest(path, *, component=None):
             publisher = EXTERNAL_PUBLISHERS.get(name) or API_LIBRARY_PUBLISHERS.get(name)
             if publisher in GROUPED and item["url"].startswith(release_prefix(GROUPED[publisher])):
                 prefix = release_prefix(GROUPED[publisher])
+            if name in CONTROLLER_KEYS and item["url"].startswith(release_prefix(CONTROLLER_KEYS[name])):
+                prefix = release_prefix(CONTROLLER_KEYS[name])
             if name == CATALOG and item["url"].startswith(prefix + "en-us%2F"):
                 prefix += "en-us%2F"
             require(item["url"].startswith(prefix),
@@ -354,6 +369,8 @@ def validate_release_manifest(path, *, component=None):
     if not component:
         minimum = pinned_packages(packages)
         required = COHORT | {name: "all" if name == CATALOG else "arm64" for name in minimum.keys() & PROVIDERS.keys()}
+        if migration:
+            required.pop("rpt-advanced-doc")
         if MEDIA in minimum:
             required[RING] = "arm64"
             sources_by_package = {item["package"]: item["source"] for item in packages}
@@ -406,7 +423,7 @@ def verify_signed_selection(packages, index, candidates, holds):
         require(key in signed, f"wrong signed package identity: {name}")
 
 
-def signed_candidates(manifest):
+def signed_candidates(manifest, *, image_packages=()):
     """Use the same read-only preflight for native smoke and the old-image migration."""
     def output(*args):
         return subprocess.check_output(args, text=True, env=dict(os.environ, LC_ALL="C"))
@@ -425,7 +442,7 @@ def signed_candidates(manifest):
              and fields[0] == uri and fields[2] == "yes"]
     require(len(paths) == 1, "missing or ambiguous signed project index")
     index = output("/usr/lib/apt/apt-helper", "cat-file", paths[0])
-    minimum = pinned_packages(manifest["packages"])
+    minimum = set(pinned_packages(manifest["packages"])).union(image_packages)
     packages = [item for item in manifest["packages"] if item["package"] in minimum]
     candidates = {}
     for name in minimum:
@@ -477,7 +494,7 @@ def verify_clean_install(manifest, pins, status=Path("/var/lib/dpkg/status")):
     """Resolve the signed Standalone cohort without help from installed project packages."""
     project = {item["package"] for item in manifest["packages"]}
     # Keep the upgrade policy for other manifest packages, including shipped defaults.
-    targets = [*pins, *sorted(project.difference(pinned_packages(manifest["packages"])))]
+    targets = [*pins, *sorted(project.difference(pin.partition("=")[0] for pin in pins))]
     with TemporaryDirectory() as directory:
         isolated = Path(directory) / "status"
         with isolated.open("w", encoding="utf-8") as stream:
@@ -564,7 +581,7 @@ def main():
         check_install_plan(manifest["packages"], Path(args.output).read_text(encoding="utf-8"))
     elif args.command == "verify-signed":
         manifest = validate_release_manifest(Path(args.input))
-        verify_clean_install(manifest, signed_candidates(manifest))
+        verify_clean_install(manifest, signed_candidates(manifest, image_packages=("rpt-advanced-doc",)))
     elif args.command == "verify-gateway-sockets":
         manifest = validate_release_manifest(Path(args.input))
         verify_gateway_sockets(manifest["packages"])
