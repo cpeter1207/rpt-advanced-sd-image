@@ -96,7 +96,7 @@ in_image sh -eu <<'SH'
 SH
 
 # The unprivileged checkout owner must never own /, /etc or boot services.
-sudo cp -a --no-preserve=ownership -- "$repo/overlay/." "$target/"
+sudo bash "$repo/scripts/overlay-ownership.sh" install "$target"
 sudo install -o root -g root -m 0644 "$repo/inputs/watchdog.json" \
     "$target/etc/rpt-advanced-watchdog/watchdog.json"
 sudo install -D -o root -g root -m 0644 "$repo/inputs/watchdog-image-order.conf" \
@@ -190,6 +190,7 @@ sudo install -d -m 0700 "$target/etc/rpt-advanced-management"
 sudo install -m 0600 /dev/null "$target/etc/rpt-advanced-management/first-boot"
 sudo rm -f -- "$target/etc/ssh/"ssh_host_* "$target/var/lib/systemd/random-seed"
 sudo truncate -s 0 "$target/etc/machine-id"
+sudo bash "$repo/scripts/overlay-ownership.sh" verify "$target"
 sudo sync
 sudo umount --recursive "$target"
 sudo losetup --detach "$loop"

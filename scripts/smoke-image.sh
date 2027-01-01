@@ -45,16 +45,7 @@ loop=$(sudo losetup --find --show --partscan "$work/smoke.img")
 sudo udevadm settle
 sudo mount "${loop}p2" "$root"
 sudo mount "${loop}p1" "$root/boot/firmware"
-# Check every overlay path, including the filesystem root, before first boot.
-(
-    cd "$repo/overlay"
-    find . -print0 | while IFS= read -r -d '' entry; do
-        if [[ $(sudo stat -c '%u:%g' -- "$root/$entry") != 0:0 ]]; then
-            echo "Unexpected image ownership: $entry" >&2
-            exit 1
-        fi
-    done
-)
+sudo bash "$repo/scripts/overlay-ownership.sh" verify "$root"
 
 for filesystem in dev proc sys; do
     sudo mount --rbind "/$filesystem" "$root/$filesystem"
